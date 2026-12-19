@@ -59,6 +59,17 @@ def validate_schema(schema: Obj, value: Any) -> None:
                 matches += 1
                 if mode == "anyOf":
                     break
+            if matches == 0 and isinstance(v, dict):
+                # Report the actual fields of the selected tagged variant, never input values.
+                discriminator = s.get("discriminator") or {}
+                tag = v.get(discriminator.get("propertyName"))
+                if isinstance(tag, str):
+                    ref = discriminator.get("mapping", {}).get(tag)
+                    if ref and {"$ref": ref} in s[mode]:
+                        variant = _reference(schema, ref)
+                        missing = [k for k in variant.get("required", []) if k not in v]
+                        _require(not missing, f"{path}: missing {', '.join(missing)}")
+                        check(variant, v, path, depth + 1)
             _require(matches == 1, f"{path}: invalid {mode} alternative")
         kind = _TYPES.get(type(v))
         if "type" in s:
@@ -143,18 +154,49 @@ def _parameters(schema: Obj) -> Obj:
     if mapping and len(json.dumps(result, ensure_ascii=False)) > 4000:
         # The discriminated request can have dozens of variants. Keep required fields by tag.
         variants = []
+        arguments: Obj = {}
         for tag, ref in mapping.items():
-            fields = [k for k in _reference(schema, ref).get("required", []) if k != "type"]
+            variant = _reference(schema, ref)
+            fields = [k for k in variant.get("required", []) if k != "type"]
             variants.append(f"{tag}({','.join(fields)})")
+            for field in fields:
+                rule = variant.get("properties", {}).get(field, {})
+                kind = rule.get("type")
+                if kind not in ("number", "string", "boolean", "integer", "object", "array"):
+                    continue
+                projection = {"type": kind}
+                if kind == "array":
+                    projection["items"] = {}
+                if field in arguments and arguments[field] != projection:
+                    # Overloaded fields stay unrestricted in the projection.
+                    arguments[field] = {}
+                else:
+                    arguments[field] = projection
         props["request"] = {
             "type": "object",
             "description": "type(required fields): " + ", ".join(variants),
-            "properties": {"type": {"type": "string", "enum": list(mapping)}},
+            "properties": {"type": {"type": "string", "enum": list(mapping)}, **arguments},
             "required": ["type"],
         }
         if '"$ref"' not in json.dumps(props):
             result.pop("$defs", None)
     return result
+
+
+def history_schema(result: object) -> Obj | None:
+    """Show a planner the call signature. Keep the original for validation and recall."""
+    if not isinstance(result, dict) or not isinstance(result.get("input_schema"), dict):
+        return None
+    schema = result["input_schema"]
+    try:
+        projected = _parameters(schema)
+    except ValueError:
+        return None
+    if len(json.dumps(projected, ensure_ascii=False)) >= len(
+        json.dumps(schema, ensure_ascii=False)
+    ):
+        return None
+    return {**result, "input_schema": projected}
 
 
 class Catalog:
@@ -201,6 +243,23 @@ class Catalog:
 
     def get(self, system_id: str, tool_name: str) -> Obj | None:
         return self._schemas.get((system_id, tool_name))
+
+    def discovered(self, visible: list[Obj]) -> dict[str, list[str]]:
+        """Retain names from directory searches even when their result pages fall out."""
+        listed = {tool["function"]["name"] for tool in visible}
+        names: dict[str, list[str]] = {}
+        remaining = 900
+        for system, tool in reversed(self.listings):
+            alias = f"{system}__{tool}"
+            if tool in ("find_customer", "verify_identity") or alias in listed:
+                continue
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", alias):
+                continue
+            cost = len(tool) + 4 + (0 if system in names else len(system) + 6)
+            if cost <= remaining:
+                names.setdefault(system, []).append(tool)
+                remaining -= cost
+        return names
 
     def virtual_tools(self) -> list[Obj]:
         out = []

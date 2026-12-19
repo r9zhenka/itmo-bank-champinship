@@ -127,3 +127,64 @@ def test_replay_and_prefix(monkeypatch, tmp_path, suite):
     data["operations"][0]["result"] = "altered"
     case.write_text(json.dumps(data))
     assert audit(case)[0]["replay"] is None
+
+
+def test_independent_limit_channels_do_not_trigger_duplicate_warning():
+    pending = {
+        "object_id": "x",
+        "channel": "sbp",
+        "period": "daily",
+        "requires_decision": True,
+        "status": "pending",
+    }
+    ops = [
+        call(
+            1,
+            "identity.verify_identity",
+            {"verified": True, "customer_id": "test"},
+            customer_id="test",
+        ),
+        call(2, "cards.get_limit_request", [pending]),
+        call(3, "cards.set_limit", {}, card_id="x", limit_type="daily_cash_withdrawal"),
+        call(4, "cards.set_limit", {}, card_id="x", limit_type="sbp", period="monthly"),
+        call(5, "support.done", "###STOP###"),
+    ]
+    assert not evaluate(ops)["findings"]
+
+
+def test_generic_loss_case_missing_link():
+    ops = [
+        call(
+            1,
+            "identity.verify_identity",
+            {"verified": True, "customer_id": "test"},
+            customer_id="test",
+        ),
+        call(2, "cards.block_card", {"status": "blocked"}, card_id="item", reason="lost"),
+        call(3, "crm.create_case", {"card_id": None}, category="card_loss"),
+        call(4, "support.done", "###STOP###"),
+    ]
+    (risk,) = evaluate(ops)["findings"]
+    assert risk["rule"] == "unlinked_card_loss" and risk["related_turn"] == 2
+    ops[2]["result"]["card_id"] = "item"
+    assert not evaluate(ops)["findings"]
+
+
+def test_unresolved_selection_and_private_diagnostics(tmp_path):
+    ops = [
+        call(1, "support.ask_client", {"request_type": "purchase_selection", "status": "unknown"}),
+        call(2, "support.done", "###STOP###"),
+    ]
+    result = evaluate(ops)
+    assert result["findings"][0]["rule"] == "unresolved_selection"
+    (tmp_path / "task_1.case.json").write_text(json.dumps({"operations": ops}))
+    (tmp_path / "task_1.jsonl").write_text(
+        json.dumps(
+            {"turn": 2, "event": "error", "error": "Local planning budget exhausted: secret"}
+        )
+    )
+    report = audit(tmp_path)[0]
+    assert report["diagnostics"] == [
+        {"turn": 3, "event": "error", "category": "planning_exhausted"}
+    ]
+    assert "secret" not in json.dumps(report)

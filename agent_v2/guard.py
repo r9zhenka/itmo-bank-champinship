@@ -57,6 +57,40 @@ def entity_type(name: str) -> str:
     }.get(name, name.removesuffix("s"))
 
 
+def limit_conflict(args: Obj, request: Obj, current: Obj | None = None) -> bool:
+    """Distinct channels or periods may be independent even on the same product."""
+    target = args.get("card_id") or args.get("account_id") or args.get("object_id")
+    if request.get("object_id") != target:
+        return False
+    product = "card" if args.get("card_id") else "account" if args.get("account_id") else None
+    if (
+        product
+        and request.get("object_type") in {"card", "account"}
+        and product != request["object_type"]
+    ):
+        return False
+    kind = args.get("limit_type")
+    channel = {
+        "daily_cash_withdrawal": "cash",
+        "sbp": "sbp",
+        "internet_operations": "internet_operations",
+    }.get(kind)
+    if channel:
+        if request.get("request_type") == "credit_limit":
+            return False
+        if (
+            request.get("channel") in {"cash", "sbp", "internet_operations"}
+            and channel != request["channel"]
+        ):
+            return False
+    period = args.get("period")
+    if not period and channel == "cash":
+        period = "daily"
+    if not period and channel == "sbp":
+        period = (current or {}).get("sbp_limit_period")
+    return not (period and request.get("period") and period != request["period"])
+
+
 class Entities:
     def __init__(self) -> None:
         self.customer: str | None = None
@@ -67,7 +101,8 @@ class Entities:
         self.cards: dict[str, Obj] = {}
         self.last4: str | None = None
         self.confirmations: dict[str, Obj] = {}
-        self.pending_limits: dict[str, str] = {}
+        self.pending_limits: dict[str, Obj] = {}
+        self.limits: dict[str, Obj] = {}
 
     def bind(self, kind: str, value: str) -> str:
         self.kinds.setdefault(value, set()).add(kind)
@@ -105,6 +140,10 @@ class Entities:
                         result.get("status") == "confirmed" or data.get("confirmed") is True
                     ):
                         self.confirmations[result["confirmation_id"]] = data
+        if tool == "get_limits" and isinstance(result, dict):
+            target = result.get("card_id") or result.get("account_id")
+            if isinstance(target, str):
+                self.limits[target] = result
         if tool in {"get_limit_request", "get_limit_requests"}:
             rows = result.get("items", [result]) if isinstance(result, dict) else result
             for row in rows if isinstance(rows, list) else []:
@@ -114,7 +153,7 @@ class Entities:
                 if not isinstance(request, str) or not isinstance(target, str):
                     continue
                 if row.get("requires_decision") is True and row.get("status") == "pending":
-                    self.pending_limits[request] = target
+                    self.pending_limits[request] = row
                 elif row.get("status") in {"approved", "declined", "cancelled", "completed"}:
                     self.pending_limits.pop(request, None)
         if tool == "get_cards":
@@ -181,8 +220,8 @@ class Entities:
 
     def guard(self, tool: str, args: Obj) -> None:
         if tool == "set_limit" and any(
-            args.get(key) in self.pending_limits.values()
-            for key in ("card_id", "account_id", "object_id")
+            limit_conflict(args, request, self.limits.get(request["object_id"]))
+            for request in self.pending_limits.values()
         ):
             raise ValueError("Pending limit request requires a decision. Check its workflow first.")
         if tool == "block_card":
@@ -201,6 +240,10 @@ class Entities:
                 if k in proof and (k.endswith("_id") or k in ("amount", "currency"))
             ):
                 raise ValueError("Missing or mismatched client confirmation")
+
+
+class RepeatedReadError(ValueError):
+    """The same read is already available in this task's recent history."""
 
 
 class LoopGuard:
@@ -237,5 +280,5 @@ class LoopGuard:
             self.writes.add(key)
             self.recent.clear()
         elif self.recent.count(key) >= 2:
-            raise ValueError("Read loop. Use an earlier result, change approach or finish.")
+            raise RepeatedReadError("Read loop. Use an earlier result, change approach or finish.")
         self.recent.append(key)

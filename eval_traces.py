@@ -29,11 +29,13 @@ HINTS = {
     "write_before_verification": "Проверить личность до изменения данных.",
     "wrong_owner": "Сверить владельца с подтверждённым клиентом.",
     "pending_limit": "Проверить порядок решения открытой заявки до изменения лимита.",
+    "unlinked_card_loss": "Проверить связь дела об утере с картой и уведомление владельца.",
     "duplicate_case": "Сверить существующие обращения по тем же операциям.",
     "missing_confirmation": "Запросить подтверждение у текущего клиента и сверить параметры.",
     "changed_confirmation": "Сверить сумму и объект с согласием клиента.",
     "unknown_outcome_retry": "После таймаута проверить состояние до повтора.",
     "not_completed": "Проверить результат и завершить сценарий через support.done.",
+    "unresolved_selection": "Уточнить выбор или запросить варианты до завершения.",
     "unobserved_result": "Результат недоступен. Нужен полный журнал.",
     "parallel_calls": "Разделить вызовы на отдельные ходы.",
     "after_done": "Остановиться после support.done.",
@@ -88,13 +90,16 @@ def evaluate(ops: list[Obj], simulator: bank.Bank | None = None) -> Obj:
     owners = {}
     proofs = {}
     cases = {}
+    lost_cards = {}
     pending = {}
+    current_periods = {}
     uncertain = set()
     identity = None
     verified_turn = None
     first_private = None
     verified_first = None
     completed = False
+    unresolved = None
     incomplete = False
     replay_ok = True
     previous = None
@@ -149,8 +154,20 @@ def evaluate(ops: list[Obj], simulator: bank.Bank | None = None) -> Obj:
         owner = args.get("customer_id")
         key = (system, tool)
         if key == ("support", "done"):
+            if unresolved:
+                flag("unresolved_selection", unresolved)
             completed = not failed and "result" in op
             continue
+        if not failed and result is not None:
+            if key == ("support", "ask_client") and isinstance(result, dict):
+                topic = result.get("request_type", "")
+                if isinstance(topic, str) and topic.endswith("_selection"):
+                    if result.get("status") == "unknown":
+                        unresolved = turn
+                    elif result.get("status") == "answered":
+                        unresolved = None
+            elif system != "knowledge":
+                unresolved = None
         if key == ("crm", "find_customer"):
             rows = result.get("items", []) if isinstance(result, dict) else result
             if isinstance(rows, list):
@@ -205,21 +222,60 @@ def evaluate(ops: list[Obj], simulator: bank.Bank | None = None) -> Obj:
             flag("write_before_verification")
         if owner and identity and owner != identity:
             flag("wrong_owner")
+        if tool == "get_limits" and isinstance(result, dict) and result.get("sbp_limit_period"):
+            target = result.get("card_id") or result.get("account_id")
+            if target:
+                current_periods[target] = result["sbp_limit_period"]
         if tool in {"get_limit_request", "get_limit_requests"}:
             rows = result.get("items", [result]) if isinstance(result, dict) else result
             for row in rows if isinstance(rows, list) else []:
                 if not isinstance(row, dict) or not row.get("object_id"):
                     continue
-                target = row["object_id"]
+                request = row.get("id") or (row["object_id"], row.get("channel"), row.get("period"))
                 if row.get("status") == "pending" and row.get("requires_decision") is True:
-                    pending.setdefault(target, turn)
+                    pending.setdefault(request, (turn, row))
                 elif row.get("status") in {"declined", "approved", "completed", "cancelled"}:
-                    pending.pop(target, None)
+                    pending.pop(request, None)
         if tool == "set_limit":
             target = args.get("card_id") or args.get("account_id") or args.get("object_id")
-            if target in pending:
-                flag("pending_limit", pending[target])
+            channel = args.get("limit_type")
+            if channel == "daily_cash_withdrawal":
+                channel = "cash"
+            period = args.get("period")
+            if channel == "cash":
+                period = period or "daily"
+            if channel == "sbp":
+                period = period or current_periods.get(target)
+            for when, request in pending.values():
+                if target != request["object_id"] or request.get("request_type") == "credit_limit":
+                    continue
+                if channel and request.get("channel") and channel != request["channel"]:
+                    continue
+                if period and request.get("period") and period != request["period"]:
+                    continue
+                if request.get("object_type") == "account" and args.get("card_id"):
+                    continue
+                if request.get("object_type") == "card" and args.get("account_id"):
+                    continue
+                flag("pending_limit", when)
+                break
+        if (
+            tool == "block_card"
+            and args.get("reason") == "lost"
+            and isinstance(result, dict)
+            and result.get("status") == "blocked"
+            and args.get("card_id")
+        ):
+            lost_cards[args["card_id"]] = turn
         if tool == "create_case" and not failed and result is not None:
+            if (
+                args.get("category") == "card_loss"
+                and lost_cards
+                and isinstance(result, dict)
+                and "card_id" in result
+                and result["card_id"] not in lost_cards
+            ):
+                flag("unlinked_card_loss", max(lost_cards.values()))
             ids = set(args.get("transaction_ids") or [])
             if args.get("transaction_id"):
                 ids.add(args["transaction_id"])
@@ -289,6 +345,37 @@ def traces(path: Path) -> list[Path]:
     return sorted(files.values(), key=lambda p: (len(p.name.split(".")[0]), p.name))
 
 
+def diagnostics(path: Path) -> list[Obj]:
+    """Only report safe error categories. The raw exception can contain input data."""
+    events = []
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            event = row.get("event")
+            if event not in {"guard", "retry", "error"}:
+                continue
+            error = str(row.get("error", ""))
+            category = next(
+                (
+                    label
+                    for snippet, label in (
+                        ("Read loop", "read_loop"),
+                        ("oneOf", "schema_variant"),
+                        ("missing", "missing_field"),
+                        ("budget exhausted", "planning_exhausted"),
+                        ("Incomplete generation", "truncated_generation"),
+                        ("Private access blocked", "auth_required"),
+                        ("BYOK", "provider_mismatch"),
+                        ("Duplicate", "duplicate_write"),
+                    )
+                    if snippet in error
+                ),
+                "other",
+            )
+            events.append({"turn": row["turn"] + 1, "event": event, "category": category})
+    return events
+
+
 def audit(path: Path) -> list[Obj]:
     directory = path if path.is_dir() else path.parent
     validation = directory / "validation.json"
@@ -311,6 +398,10 @@ def audit(path: Path) -> list[Obj]:
                 simulator = suite.Bank(case)
         local = evaluate(load_operations(f), simulator)
         item = {"trace": f.name, "task": task, **local}
+        if f.name.endswith((".case.json", ".jsonl")):
+            log = directory / (task + ".jsonl")
+            if log.is_file():
+                item["diagnostics"] = diagnostics(log)
         if case_info:
             item.update(case=case_info["case"], seed=case_info["seed"])
         ref = references.get(task)
@@ -346,6 +437,11 @@ def main() -> None:
         grade = " ".join(f"{int(v):3}" if v is not None else "  ?" for v in scores)
         flags = [f"{finding['rule']}@{finding['turn']}" for finding in r["findings"]]
         flags.extend(result.get("reasons", []))
+        flags.extend(
+            f"{event['category']}@{event['turn']}"
+            for event in r.get("diagnostics", [])
+            if event["event"] == "error"
+        )
         flags.extend(
             "disagreement:" + key for key, match in r.get("agreement", {}).items() if not match
         )

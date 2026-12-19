@@ -397,3 +397,164 @@ def test_truncated_response_retry_and_failed_export(monkeypatch, tmp_path):
     assert (agent.directory / "task_1.case.json").is_file()
     assert result["stop"] == "failed" and len(seen) == 2
     assert "truncated" in seen[1]["last_notice"]
+
+
+def test_recall_does_not_consume_invalid_plan_budget(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    attempted = 0
+
+    def planner(payload):
+        nonlocal attempted
+        view = json.loads(payload["messages"][-1]["content"])
+        if view["auth"] == "verified" and attempted < 4:
+            attempted += 1
+            proposal = (
+                propose("recall", index=1)
+                if attempted == 1
+                else propose("bank_directory", operation="open_tool", system_id="demo")
+            )
+            return {"choices": [{"message": proposal}]}
+        return scripted(payload)
+
+    agent = BankAgent(simulate=planner, demo=True)
+    result = episode(AgentService(agent), real_bank("single")[0].case)
+    assert attempted == 4 and result["db"] and result["action"]
+
+
+def test_document_cache_is_scoped_and_versioned():
+    _, controller = real_bank()
+    args = {"path": "doc", "start_line": 2, "end_line": 4}
+    fields = {
+        "path": {"type": "string"},
+        "start_line": {"type": "integer"},
+        "end_line": {"type": "integer"},
+    }
+    controller.catalog.observe(
+        {"operation": "open_tool", "system_id": "knowledge", "tool_name": "file_read"},
+        {
+            "system_id": "knowledge",
+            "tool_name": "file_read",
+            "input_schema": {"type": "object", "properties": fields},
+        },
+    )
+    turn = controller.propose(propose("knowledge__file_read", **args), 0)
+    result = {**args, "content": "two\nthree\nfour", "sha256": "version"}
+    controller.receive(Incoming(None, {turn.calls[0]["id"]: json.dumps(result)}, None, None))
+    request = {**args, "start_line": 3}
+    with pytest.raises(ValueError, match="already shown"):
+        assert controller.propose(propose("knowledge__file_read", **request), 1) is None
+        assert controller.pending is None
+        controller.propose(propose("knowledge__file_read", **request), 1)
+    assert controller.context.passage(request)["content"] == "three\nfour"
+    assert controller.context.passage({**args, "start_line": 1}) is None
+    assert real_bank()[1].context.passage(request) is None
+    controller.context.remember_document({"path": "doc", "sha256": "changed"})
+    assert controller.context.passage(request) is None
+
+
+def test_limit_decision_is_scoped_to_product_channel_and_period():
+    registry = Entities()
+    request = {
+        "id": "r",
+        "object_id": "x",
+        "object_type": "card",
+        "channel": "sbp",
+        "period": "daily",
+        "status": "pending",
+        "requires_decision": True,
+        "request_type": "spending_limit",
+    }
+    registry.observe("get_limit_request", [request])
+    args = {"card_id": "x", "limit_type": "sbp"}
+    with pytest.raises(ValueError, match="Pending"):
+        registry.guard("set_limit", args)
+    registry.guard("set_limit", {"card_id": "x", "limit_type": "daily_cash_withdrawal"})
+    registry.guard("set_limit", {"account_id": "x", "limit_type": "sbp"})
+    registry.observe("get_limits", {"card_id": "x", "sbp_limit_period": "monthly"})
+    registry.guard("set_limit", args)
+
+
+def test_repeated_catalogue_lookup_points_at_the_latest_record():
+    bank, controller = real_bank()
+    request = propose("bank_directory", operation="list_systems")
+    for _ in range(2):
+        execute(bank, controller, controller.propose(request, bank.turns))
+    with pytest.raises(ValueError, match=r"recall\(index=2\)"):
+        controller.propose(request, bank.turns)
+    record = controller.context.changes(2)["records"][-1]
+    assert record["tool"] == "recall" and record["result"].startswith("record=2 ")
+    with pytest.raises(ValueError, match="Read loop"):
+        controller.propose(request, bank.turns)
+    assert len(controller.context) == 3 and not controller.pending
+
+
+@pytest.mark.parametrize("lookups,invalid", [(0, 4), (3, 0), (2, 4)])
+def test_recovery_once_then_normal_tools(monkeypatch, tmp_path, lookups, invalid):
+    monkeypatch.chdir(tmp_path)
+    forced = [propose("recall", index=1)] * lookups + [
+        propose("bank_directory", operation="open_tool", system_id="demo")
+    ] * invalid
+    seen = []
+
+    def planner(payload):
+        view = json.loads(payload["messages"][-1]["content"])
+        if view["auth"] == "verified":
+            seen.append((view, {tool["function"]["name"] for tool in payload["tools"]}))
+            if forced:
+                return {"choices": [{"message": forced.pop(0)}]}
+        return scripted(payload)
+
+    agent = BankAgent(simulate=planner, demo=True)
+    result = episode(AgentService(agent), real_bank("single")[0].case)
+    assert result["db"] and result["action"] and not forced
+    view, names = seen[lookups + invalid]
+    assert view["retry_guidance"] and view["summary"] and view["auth"] == "verified"
+    if invalid:
+        assert view["unsent_proposal"]["name"] == "bank_directory"
+    assert names == {"bank_call", "bank_directory"}
+    assert "recall" in seen[lookups + invalid + 1][1]
+    assert sum("retry_guidance" in view for view, _ in seen) == 1
+
+
+def test_recovery_cannot_grant_private_access(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def planner(payload):
+        seen.append(json.loads(payload["messages"][-1]["content"]))
+        request = propose("bank_call", system_id="cards", tool_name="get_cards", arguments={})
+        return {"choices": [{"message": request}]}
+
+    from validate import ValidationAgent
+
+    agent = ValidationAgent(simulate=planner, demo=True)
+    result = episode(AgentService(agent), real_bank("single")[0].case)
+    assert agent.exported.wait(3)
+    assert len(seen) == 5 and seen[-1]["retry_guidance"]
+    assert result["stop"] == "failed" and result["turns"] == 0
+
+
+def test_unknown_selection_prompts_once_without_dispatching_or_forcing_a_write():
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    review = controller.review
+    review.observe(
+        "support", "ask_client", {"request_type": "item_selection", "status": "unknown"}, 7
+    )
+    finish = propose("bank_call", system_id="support", tool_name="done", arguments={})
+    assert controller.propose(finish, bank.turns) is None
+    assert "unknown" in controller.notice and controller.pending is None
+    assert review.references() == {"support.ask_client": 7}
+    turn = controller.propose(finish, bank.turns)
+    assert turn.calls[0]["arguments"]["tool_name"] == "done"
+
+
+def test_unlinked_case_and_read_only_finish_checks_are_independent():
+    _, controller = real_bank()
+    review = controller.review
+    assert not review.hint("crm", "create_case", {"card_id": "$CARD_1"})
+    assert review.hint("crm", "create_case", {"customer_id": "$CUSTOMER"})
+    assert not review.hint("crm", "create_case", {})
+    review.observe("crm", "create_case", {"error": "no object"}, 1)
+    assert review.hint("support", "send_support_message", {})
+    assert not review.hint("support", "done", {})

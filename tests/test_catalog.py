@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from agent_v2.catalog import Catalog, validate_schema
+from agent_v2.catalog import Catalog, history_schema, validate_schema
+from agent_v2.context import Context
 
 
 def tool(name, schema=None):
@@ -117,9 +118,18 @@ def test_long_discriminated_request_keeps_validation():
             }
         },
     }
-    catalog.observe({"operation": "open_tool"}, tool("ask_client", schema))
+    item = tool("ask_client", schema)
+    catalog.observe({"operation": "open_tool"}, item)
+    context = Context()
+    context.add("open_tool", {}, item, projection=history_schema(item))
+    record = context.snapshot()["records"][0]
+    assert record["partial"] and "choice(amount)" in str(record)
+    assert "$defs" not in str(record) and "$defs" in context.recall(1)
+    assert catalog.get("custom", "ask_client")["input_schema"] == schema
     [fn] = catalog.virtual_tools()
     assert "choice(amount)" in str(fn)
+    args = fn["function"]["parameters"]["properties"]["request"]["properties"]
+    assert args["amount"] == {"type": "number"}
     assert "$ref" not in str(fn)
     for amount in ("private", True, -1, 1.025):
         with pytest.raises(ValueError) as exc:
@@ -159,3 +169,31 @@ def test_unresolved_reference_not_exposed():
         tool("unresolved", {"properties": {"value": {"$ref": "#/absent"}}}),
     )
     assert not catalog.virtual_tools()
+
+
+def test_tagged_error_shows_missing_fields_without_echoing_values():
+    from agent_v2.catalog import validate_schema
+
+    schema = {
+        "$defs": {"Selection": {"required": ["type", "amount", "merchant"]}},
+        "oneOf": [{"$ref": "#/$defs/Selection"}],
+        "discriminator": {"propertyName": "type", "mapping": {"choice": "#/$defs/Selection"}},
+    }
+    with pytest.raises(ValueError, match="missing amount, merchant"):
+        validate_schema(schema, {"type": "choice"})
+
+
+def test_discovery_survives_compaction_without_promoting_unopened_tools():
+    catalog = Catalog()
+    catalog.observe(
+        {"operation": "list_tools"},
+        {"items": [tool("find_customer"), tool("get_orders"), tool("track"), tool("bad name")]},
+    )
+    catalog.observe({"operation": "open_tool"}, tool("track"))
+    assert catalog.discovered(catalog.virtual_tools()) == {"custom": ["get_orders"]}
+    assert catalog.get("custom", "get_orders") is None
+    assert Catalog().discovered([]) == {}
+    catalog.observe(
+        {"operation": "list_tools"}, {"items": [tool(f"get_item_{i}") for i in range(1000)]}
+    )
+    assert len(json.dumps(catalog.discovered([]))) <= 900

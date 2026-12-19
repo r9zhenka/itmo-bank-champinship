@@ -115,7 +115,8 @@ class _Record:
     raw: str
     brief: str
     long: str
-    important: bool
+    priority: int
+    tool: str
 
 
 class Context:
@@ -126,13 +127,66 @@ class Context:
             raise ValueError("Context needs at least 128 characters")
         self.max_chars = max_chars
         self._records: list[_Record] = []
+        self._documents: dict[str, tuple[str, list[tuple[int, int, int]]]] = {}
 
-    def add(self, tool: str, args: dict, result: Any) -> None:
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def remember_document(self, result: Any) -> None:
+        """Index only versioned, numbered passages from the bank knowledge base."""
+        if not isinstance(result, dict) or not isinstance(result.get("path"), str):
+            return
+        path = result["path"]
+        version = result.get("sha256")
+        start, end = result.get("start_line"), result.get("end_line")
+        content = result.get("content")
+        if not version or not isinstance(version, str):
+            self._documents.pop(path, None)
+            return
+        if path not in self._documents or self._documents[path][0] != version:
+            self._documents[path] = (version, [])
+        if (
+            type(start) is int
+            and type(end) is int
+            and isinstance(content, str)
+            and 1 <= start <= end
+            and len(content.splitlines()) == end - start + 1
+        ):
+            self._documents[path][1].append((start, end, len(self._records)))
+
+    def passage(self, args: dict) -> dict | None:
+        if set(args) - {"path", "start_line", "end_line"}:
+            return None
+        path = args.get("path")
+        start, end = args.get("start_line", 1), args.get("end_line")
+        if not isinstance(path, str) or type(start) is not int or type(end) is not int:
+            return None
+        if path not in self._documents or not 1 <= start <= end:
+            return None
+        version, spans = self._documents[path]
+        for lo, hi, index in reversed(spans):
+            if lo <= start <= end <= hi:
+                result = json.loads(self._records[index - 1].raw)["result"]
+                lines = result["content"].splitlines(keepends=True)
+                return {
+                    "source_index": index,
+                    "path": path,
+                    "sha256": version,
+                    "start_line": start,
+                    "end_line": end,
+                    "content": "".join(lines[start - lo : end - lo + 1]),
+                }
+        return None
+
+    def add(self, tool: str, args: dict, result: Any, *, projection: dict | None = None) -> None:
         index = len(self._records) + 1
         header = {"index": index, "tool": tool}
         raw = _json({**header, "args": args, "result": result})
         view = raw
-        if tool == "file_search":
+        if projection is not None:
+            result = projection
+            view = _json({**header, "partial": True, "args": args, "result": result})
+        if tool in {"file_search", "corpus_command"}:
             grouped = _group_matches(result)
             candidate = _json({**header, "args": args, "result": grouped})
             if len(candidate) < len(raw):
@@ -153,13 +207,26 @@ class Context:
                 item.pop("tool")
             return _json(item)
 
-        # Preserve changes, client responses and diagnostics ahead of catalogue noise.
-        read = tool.startswith(("get_", "file_", "read_", "list_", "open_tool", "search_"))
-        error = isinstance(result, str) or (isinstance(result, dict) and "error" in result)
+        # Keep evidence from business systems ahead of superseded directory entries.
+        search = tool.startswith(("file_", "open_tool", "search_")) or tool in {
+            "corpus_command",
+            "recall",
+            "list_systems",
+            "list_tools",
+            "find_customer",
+            "verify_identity",
+        }
+        read = tool.startswith(("get_", "read_", "list_"))
+        error = (
+            isinstance(result, str) and result.startswith(("Error:", "INVALID_", "UNKNOWN_"))
+        ) or (isinstance(result, dict) and "error" in result)
+        priority = 0 if search else 2 if read else 3
+        if error:
+            priority = 1
         cap = max(self.max_chars - 64, 64)
         brief = fit(min(400, cap))
         long = fit(min(cap, max(500, self.max_chars * 3 // 5)))
-        self._records.append(_Record(raw, brief, long, error or not read))
+        self._records.append(_Record(raw, brief, long, priority, tool))
 
     def changes(self, since: int) -> dict:
         """Evidence since the last model request, without rewriting earlier messages."""
@@ -167,6 +234,12 @@ class Context:
             "count": len(self._records),
             "records": [json.loads(r.long) for r in self._records[since:]],
         }
+
+    def snapshot(self) -> dict:
+        """Leave room for new turns without truncating the latest result to a tiny preview."""
+        latest = len(self._records[-1].long) if self._records else 0
+        budget = max(self.max_chars * 2 // 5, latest + self.max_chars // 5)
+        return json.loads(self.render(limit=budget))
 
     def render(self, *, limit: int | None = None) -> str:
         """Reserve space for the latest result. Emit selected records in original order."""
@@ -179,17 +252,19 @@ class Context:
             chosen[count - 1] = last.long if len(last.long) <= remaining else last.brief
             remaining -= len(chosen[count - 1])
 
-        order = sorted(
-            range(count - 1),
-            key=lambda i: (i >= count - 4, self._records[i].important, i),
-            reverse=True,
-        )
+        latest = {r.tool: i for i, r in enumerate(self._records)}
+
+        def rank(i: int) -> tuple:
+            item = self._records[i]
+            return (i >= count - 3, item.priority, latest[item.tool] == i, i)
+
+        order = sorted(range(count - 1), key=rank, reverse=True)
         for i in order:
             text = self._records[i].brief
             if len(text) + 1 <= remaining:
                 chosen[i] = text
                 remaining -= len(text) + 1
-        for i in sorted(chosen, reverse=True):
+        for i in sorted(chosen, key=rank, reverse=True):
             text = self._records[i].long
             extra = len(text) - len(chosen[i])
             if 0 < extra <= remaining:

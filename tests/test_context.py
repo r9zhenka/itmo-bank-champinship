@@ -99,3 +99,18 @@ def test_invalid_recall(index, offset):
     context.add("noop", {}, None)
     with pytest.raises(ValueError):
         context.recall(index, offset)
+
+
+def test_summary_keeps_business_facts_through_search_and_latest_passage():
+    context = Context()
+    context.add("get_products", {}, {"id": "$PRODUCT_1"})
+    context.add("ask_client", {}, {"status": "answered", "data": {"option": "mobile"}})
+    for i in range(50):
+        context.add("corpus_command", {"query": i}, {"content": "a" * 900})
+    context.add("file_read", {}, {"content": "b" * 13000})
+    snapshot = context.snapshot()
+    assert snapshot["count"] == 53
+    records = snapshot["records"]
+    assert [item["index"] for item in records[:2]] == [1, 2]
+    assert records[-1]["result"]["content"] == "b" * 13000
+    assert len(records) < 53

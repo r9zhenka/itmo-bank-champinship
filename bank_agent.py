@@ -279,7 +279,11 @@ class BankAgent(Agent):
                 controller.notice = str(exc)
                 self.log(task, "guard", error=controller.notice)
         # Local recall and invalid plans take no bank turns. Bound inference per turn.
-        attempts = 4 if controller else 2
+        # Allow up to three successful local lookups independently of rejected proposals.
+        # A single inference retry has its own counter, even after a recall.
+        attempts = 8 if controller else 2
+        rejections = lookups = retries = 0
+        recovery = False
         for attempt in range(1, attempts + 1):
             if task.ended:
                 return Turn(failure="Task closed")
@@ -287,11 +291,18 @@ class BankAgent(Agent):
             try:
                 payload = (
                     controller.payload(
-                        dialogue.options, dialogue.messages[0]["content"], task.turn_index
+                        dialogue.options,
+                        dialogue.messages[0]["content"],
+                        task.turn_index,
+                        recovery=recovery,
                     )
                     if controller
                     else {**dialogue.options, "messages": dialogue.messages}
                 )
+                if recovery:
+                    self.log(
+                        task, "recovery", attempt=attempt, rejections=rejections, lookups=lookups
+                    )
                 filename = f"turn_{task.turn_index:03d}_attempt_{attempt}.json.gz"
                 body = encode_request(payload)
                 self.save_input(Path("llm") / task.id / filename, body)
@@ -319,17 +330,28 @@ class BankAgent(Agent):
                         turn = controller.propose(choice["message"], task.turn_index)
                         if turn is not None:
                             return turn
+                        lookups += 1
                         self.log(task, "local", attempt=attempt)
+                        if recovery:
+                            break
+                        recovery = lookups >= 3
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError) as exc:
                         controller.notice = (
                             str(exc) if isinstance(exc, ValueError) else "Invalid call"
                         )
                         self.log(task, "guard", error=controller.notice, attempt=attempt)
+                        rejections += 1
+                        if recovery:
+                            break
+                        recovery = rejections >= 4
+                    if attempt == attempts - 1:
+                        recovery = True
                     continue
                 return dialogue.decide(response, task.turn_index)
             except ModelError as exc:
-                if task.ended or not exc.retry or attempt >= 2:
+                if task.ended or not exc.retry or retries or attempt >= attempts:
                     raise
+                retries += 1
                 if controller and str(exc) == "Incomplete generation":
                     controller.notice = "Output was truncated. Return one concise tool call now."
                 self.log(task, "retry", error=str(exc), attempt=attempt)
