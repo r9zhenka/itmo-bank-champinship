@@ -279,11 +279,12 @@ class BankAgent(Agent):
                 controller.notice = str(exc)
                 self.log(task, "guard", error=controller.notice)
         # Local recall and invalid plans take no bank turns. Bound inference per turn.
-        # Allow up to three successful local lookups independently of rejected proposals.
+        # Lookups can change the available tools, but do not spend schema repair attempts.
         # A single inference retry has its own counter, even after a recall.
         attempts = 8 if controller else 2
         rejections = lookups = retries = 0
         recovery = False
+        prior_errors: set[str] = set()
         for attempt in range(1, attempts + 1):
             if task.ended:
                 return Turn(failure="Task closed")
@@ -332,18 +333,23 @@ class BankAgent(Agent):
                             return turn
                         lookups += 1
                         self.log(task, "local", attempt=attempt)
-                        if recovery:
-                            break
-                        recovery = lookups >= 3
+                        recovery = recovery or lookups >= 3
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError) as exc:
                         controller.notice = (
                             str(exc) if isinstance(exc, ValueError) else "Invalid call"
                         )
                         self.log(task, "guard", error=controller.notice, attempt=attempt)
                         rejections += 1
-                        if recovery:
+                        repeated = controller.notice in prior_errors
+                        prior_errors.add(controller.notice)
+                        if rejections >= 5 and repeated:
                             break
-                        recovery = rejections >= 4
+                        if repeated:
+                            controller.notice += (
+                                " Same rejection. Use the supplied constraints or switch to a "
+                                "different relevant read. Do not invent a client answer."
+                            )
+                        recovery = recovery or rejections >= 4
                     if attempt == attempts - 1:
                         recovery = True
                     continue

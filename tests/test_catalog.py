@@ -129,7 +129,7 @@ def test_long_discriminated_request_keeps_validation():
     [fn] = catalog.virtual_tools()
     assert "choice(amount)" in str(fn)
     args = fn["function"]["parameters"]["properties"]["request"]["properties"]
-    assert args["amount"] == {"type": "number"}
+    assert args["amount"] == {"type": "number", "exclusiveMinimum": 0, "multipleOf": 0.01}
     assert "$ref" not in str(fn)
     for amount in ("private", True, -1, 1.025):
         with pytest.raises(ValueError) as exc:
@@ -197,3 +197,80 @@ def test_discovery_survives_compaction_without_promoting_unopened_tools():
         {"operation": "list_tools"}, {"items": [tool(f"get_item_{i}") for i in range(1000)]}
     )
     assert len(json.dumps(catalog.discovered([]))) <= 900
+
+
+def test_tagged_request_constraints_survive_projection_and_diagnostics():
+    definitions = {
+        "Ship": {
+            "type": "object",
+            "description": "x" * 5000,
+            "required": ["type", "channel"],
+            "properties": {
+                "type": {"const": "ship"},
+                "channel": {"type": "string", "enum": ["mail", "locker"]},
+                "boxes": {"type": "array", "items": {"$ref": "#/$defs/Box"}},
+            },
+            "additionalProperties": False,
+        },
+        "Visit": {
+            "type": "object",
+            "required": ["type", "channel"],
+            "properties": {"type": {"const": "visit"}, "channel": {"const": "branch"}},
+        },
+        "Box": {"type": "integer", "minimum": 1},
+    }
+    mapping = {"ship": "#/$defs/Ship", "visit": "#/$defs/Visit"}
+    request = {
+        "oneOf": [{"$ref": ref} for ref in mapping.values()],
+        "discriminator": {"propertyName": "type", "mapping": mapping},
+    }
+    schema = {"$defs": definitions, "properties": {"request": request}}
+    spec = {**tool("ask_client", schema), "system_id": "support"}
+    catalog = Catalog()
+    catalog.observe({"operation": "open_tool"}, spec)
+    projected = catalog.virtual_tools()[0]["function"]["parameters"]
+    signature = projected["properties"]["request"]
+    assert "boxes?" in signature["description"]
+    assert signature["properties"]["channel"]["anyOf"] == [
+        {"type": "string", "enum": ["mail", "locker"]},
+        {"const": "branch"},
+    ]
+    assert projected["$defs"] == {"Box": definitions["Box"]}
+    selected = catalog.request_schema("ship")
+    assert selected["$defs"] == projected["$defs"]
+    validate_schema(selected, {"type": "ship", "channel": "locker", "boxes": [2]})
+    with pytest.raises(ValueError, match="out of range"):
+        validate_schema(selected, {"type": "ship", "channel": "locker", "boxes": [0]})
+    for req, match in [
+        ("secret", "expected object.*ship.*visit"),
+        ({"type": "secret"}, "expected object.*ship.*visit"),
+        ({"type": "ship", "channel": "secret"}, "invalid enum.*mail.*locker"),
+        ({"type": "visit", "channel": "secret"}, "invalid const.*branch"),
+        ({"type": "ship", "channel": "mail", "secret": 3}, "unexpected property.*boxes"),
+    ]:
+        with pytest.raises(ValueError, match=match) as exc:
+            validate_schema(schema, {"request": req})
+        assert "secret" not in str(exc.value)
+    with pytest.raises(ValueError, match="Open"):
+        Catalog().request_schema("ship")
+
+
+def test_catalogue_pagination_is_bounded_and_cursors_are_query_specific():
+    catalog = Catalog()
+    for system in ["store", "orders"]:
+        first = {"operation": "list_tools", "system_id": system}
+        catalog.observe(first, {"items": [], "next_cursor": "1"})
+        second = {**first, "cursor": "1"}
+        assert catalog.next_page == second
+        catalog.validate("bank_directory", second)
+        catalog.observe(second, {"items": [], "next_cursor": "2"})
+        third = {**first, "cursor": "2"}
+        assert catalog.next_page == third
+        catalog.observe(third, {"items": [], "next_cursor": "3"})
+        assert catalog.next_page is None
+        catalog.validate("bank_directory", {**first, "cursor": "3"})
+    catalog.observe({"operation": "list_systems"}, {"items": [], "next_cursor": "cycle"})
+    catalog.observe(catalog.next_page, {"items": [], "next_cursor": "cycle"})
+    assert catalog.next_page is None
+    with pytest.raises(ValueError, match="cursor"):
+        catalog.validate("bank_directory", {"operation": "list_systems", "cursor": "1"})

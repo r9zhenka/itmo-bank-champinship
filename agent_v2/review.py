@@ -11,31 +11,61 @@ class Review:
         self.pending_selection = False
         self.declined = False
         self.changed = False
+        self.reads: dict[str, int] = {}
+        self.constraints: dict[str, int] = {}
+        self.questions: dict[str, int] = {}
+        self.regulation = 0
         self.reviewed: set[str] = set()
 
     def observe(self, system: str, tool: str, result: Any, index: int) -> None:
-        if system == "knowledge":
-            return
         key = f"{system}.{tool}"
-        self.last.pop(key, None)
-        self.last[key] = index
+        if system != "knowledge":
+            self.last.pop(key, None)
+            self.last[key] = index
         if isinstance(result, str) and result.startswith(
-            ("Error:", "UNKNOWN_", "INVALID_", "Ошибка")
+            ("Error:", "ERR_", "UNKNOWN_", "INVALID_", "Ошибка")
         ):
             return
         if isinstance(result, dict) and result.get("error"):
             return
+        if system == "knowledge":
+            if isinstance(result, dict) and result.get("content"):
+                self.regulation = index
+            return
         if key == "support.ask_client":
             if isinstance(result, dict):
                 status = result.get("status")
-                if str(result.get("request_type")).endswith("_selection"):
+                kind = str(result.get("request_type"))
+                self.questions[kind] = index
+                if kind.endswith("_selection"):
                     self.pending_selection = status == "unknown"
                 if status in ("declined", "refused"):
                     self.declined = True
             return
         if tool.startswith(("get_", "list_", "search_", "find_", "read_", "check_")):
+            self.reads[key] = index
+            rows = result.get("items", [result]) if isinstance(result, dict) else result
+            for row in rows if isinstance(rows, list) else []:
+                if not isinstance(row, dict):
+                    continue
+                for name, flag in row.items():
+                    if (name.endswith("_allowed") and flag is False) or (
+                        name.endswith("_required") and flag is True
+                    ):
+                        self.constraints[name] = index
+            return
+        if isinstance(result, dict) and result.get("status") in ("error", "failed", "declined"):
             return
         self.changed = True
+
+    def evidence(self) -> Obj:
+        """Index references are historical evidence, never grants of permission."""
+        return {
+            "reads": dict(list(self.reads.items())[-10:]),
+            "client_answers": dict(list(self.questions.items())[-8:]),
+            "constraint_observations": dict(list(self.constraints.items())[-8:]),
+            "last_document": self.regulation or None,
+        }
 
     def hint(self, system: str, tool: str, args: Obj) -> str:
         if tool == "create_case" and not any(
@@ -46,6 +76,13 @@ class Review:
                 "Проверь, предусмотрена ли профильная операция и нужно ли связать обращение "
                 "с конкретным объектом. Проверь обязательные уведомления."  # noqa: RUF001
             )
+        elif tool == "escalate_to_human" and (not self.reads or self.pending_selection):
+            category = "escalate"
+            issue = (
+                "Проверь условия эскалации, найди нужный объект по операциям клиента "
+                "и проверь обязательные ссылки по схеме. При угрозе или требовании "
+                "регламента не задерживай передачу."
+            )
         elif system == "support" and tool in ("done", "send_support_message"):
             category = "finish"
             if self.declined:
@@ -53,14 +90,15 @@ class Review:
             if self.pending_selection:
                 issue = (
                     "Клиент не выбрал объект. Статус unknown не означает отказ. "
-                    "Проверь доступные варианты и уточни по фактам, если это возможно."
+                    "Проверь записи в профильной системе и реквизиты кандидатов. "
+                    "При неоднозначности не меняй состояние и не угадывай выбор клиента."
                 )
             elif not self.changed:
                 issue = (
-                    "Сверь каждую просьбу клиента с полученными данными. Достаточно ли "  # noqa: RUF001
-                    "оснований для ответа? Если клиент просил действие или выдачу документа, "
-                    "проверь, выполнено ли это либо объяснён ли обоснованный отказ. "
-                    "При справочном вопросе ничего не меняй."
+                    "Сопоставь каждую часть запроса с первичным источником в evidence. "  # noqa: RUF001
+                    "Проверь применимость условий к продукту клиента. Если просили выдачу "
+                    "или изменение, проверь наличие профильной операции через list_tools "
+                    "до отказа. При справочном вопросе ничего не меняй."
                 )
             else:
                 return ""
@@ -69,6 +107,11 @@ class Review:
         if category in self.reviewed:
             return ""
         self.reviewed.add(category)
+        if self.constraints:
+            issue += (
+                " В истории есть ограничения. Сверь их с актуальным состоянием нужного "  # noqa: RUF001
+                "объекта и регламентом. Не обходи запреты."  # noqa: RUF001
+            )
         return (
             "Действие пока не отправлено. "
             + issue

@@ -10,7 +10,7 @@ from a2a_agent import AgentService, TaskState, text_part
 from bank_agent import LUNA, MODELS, BankAgent
 from report_runs import read_stats
 from validation import bank as standard
-from validation import challenge, policy
+from validation import challenge, discovery, policy
 from validation.bank import Case
 
 
@@ -29,7 +29,12 @@ class ValidationAgent(BankAgent):
 
 
 def episode(service: AgentService, case: Case) -> dict[str, Any]:
-    bank = (standard if case.kind in {"public", "card", "transfer"} else challenge).Bank(case)
+    if case.kind == "archive":
+        bank = discovery.Bank(case)
+    elif case.kind in {"public", "card", "transfer"}:
+        bank = standard.Bank(case)
+    else:
+        bank = challenge.Bank(case)
     task_id = None
     reason = "failed"
 
@@ -99,7 +104,8 @@ def main() -> int:
     parser.add_argument("--model", choices=list(MODELS), help="OpenRouter model for --live")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=1, help="Number of successive seeds")
-    parser.add_argument("--suite", choices=["standard", "challenge"], default="standard")
+    suites = {"standard": standard, "challenge": challenge, "discovery": discovery}
+    parser.add_argument("--suite", choices=suites, default="standard")
     parser.add_argument("--case", action="append")
     parser.add_argument(
         "--baseline", action="store_true", help="Test the original agent (live only)"
@@ -109,14 +115,14 @@ def main() -> int:
         parser.error("Use a positive count. Baseline requires --live.")
     if args.model and not args.live:
         parser.error("--model requires --live")
-    scenarios = standard.scenarios if args.suite == "standard" else challenge.scenarios
+    scenarios = suites[args.suite].scenarios
     if args.case and set(args.case) - {c.name for c in scenarios()}:
         parser.error("Unknown case for this suite")
 
     def scripted(payload):
         if args.suite == "standard":
             return policy.scripted(payload)
-        return challenge.scripted(policy.merged(payload))
+        return suites[args.suite].scripted(policy.merged(payload))
 
     mode = "OpenRouter" if args.live else "offline scripted planner"
     agent = ValidationAgent(

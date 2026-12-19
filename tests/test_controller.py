@@ -511,7 +511,7 @@ def test_recovery_once_then_normal_tools(monkeypatch, tmp_path, lookups, invalid
     assert view["retry_guidance"] and view["summary"] and view["auth"] == "verified"
     if invalid:
         assert view["unsent_proposal"]["name"] == "bank_directory"
-    assert names == {"bank_call", "bank_directory"}
+    assert names == {"bank_call", "bank_directory", "support__ask_client"}
     assert "recall" in seen[lookups + invalid + 1][1]
     assert sum("retry_guidance" in view for view, _ in seen) == 1
 
@@ -558,3 +558,93 @@ def test_unlinked_case_and_read_only_finish_checks_are_independent():
     review.observe("crm", "create_case", {"error": "no object"}, 1)
     assert review.hint("support", "send_support_message", {})
     assert not review.hint("support", "done", {})
+
+
+def test_schema_repair_after_local_lookups_keeps_protections(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def planner(payload):
+        view = json.loads(payload["messages"][-1]["content"])
+        if view["auth"] == "verified":
+            seen.append(view)
+            if len(seen) <= 3:
+                message = propose("recall", index=len(seen))
+                return {"choices": [{"message": message}]}
+            if len(seen) == 4:
+                return {"choices": [{"message": propose("support__ask_client", request="bad")}]}
+        return scripted(payload)
+
+    agent = BankAgent(simulate=planner, demo=True)
+    result = episode(AgentService(agent), real_bank("single")[0].case)
+    assert result["db"] and result["action"]
+    assert seen[3]["retry_guidance"] and "unsent_proposal" not in seen[3]
+    assert seen[4]["last_notice"] and seen[4]["turn"] == seen[3]["turn"]
+    assert seen[5]["turn"] > seen[4]["turn"]
+
+
+def test_request_inspection_is_local_and_does_not_ask_the_customer():
+    from validation import discovery
+
+    bank = discovery.Bank(discovery.scenarios(44)[0])
+    controller = Controller(
+        RunSetup(bank.setup["instructions"], bank.setup["tools"], bank.setup["rules"], bank.opening)
+    )
+    authenticate(bank, controller)
+    before = bank.turns
+    request = propose("request_schema", request_type="notice_query")
+    assert controller.propose(request, before) is None
+    record = controller.context.snapshot()["records"][-1]
+    assert record["tool"] == "request_schema"
+    assert bank.field in record["result"]["properties"]["field"]["enum"]
+    assert controller.pending is None and bank.turns == before
+    assert "question" not in bank.events and bank.secret not in str(record)
+    with pytest.raises(ValueError, match="Available request types"):
+        controller.propose(propose("request_schema", request_type="made_up"), before)
+
+
+def test_empty_directory_search_offers_systems_once_and_preserves_prefix():
+    bank, controller = real_bank()
+    first = controller.payload({}, "system", 0)
+    request = propose("bank_directory", operation="search_tools", query="no such result")
+    execute(bank, controller, controller.propose(request, 0))
+    page = controller.automatic(1)
+    assert page.calls[0]["arguments"] == {"operation": "list_systems"}
+    execute(bank, controller, page)
+    assert controller.automatic(2) is None
+    after = controller.payload({}, "system", 2)
+    assert after["messages"][:2] == first["messages"]
+    assert after["tools"] == first["tools"]
+    state = json.loads(after["messages"][-1]["content"])
+    assert "ONE" in state["catalog_hint"] and "payments" in state["systems"]
+    assert controller.payload({}, "system", 2) == after
+    execute(bank, controller, controller.propose(request, 2))
+    assert controller.automatic(3) is None
+
+
+def test_no_extra_directory_calls_when_near_turn_limit():
+    bank, controller = real_bank()
+    index = bank.setup["rules"]["max_turns"] - 2
+    search = propose("bank_directory", operation="search_tools", query="nothing here")
+    execute(bank, controller, controller.propose(search, index))
+    assert controller.automatic(index + 1) is None
+
+
+def test_review_records_evidence_and_checks_escalation_separately():
+    _, controller = real_bank()
+    review = controller.review
+    review.observe(
+        "support", "ask_client", {"request_type": "object_selection", "status": "unknown"}, 1
+    )
+    assert review.hint("support", "escalate_to_human", {})
+    assert not review.hint("support", "escalate_to_human", {})
+    review.observe("support", "escalate_to_human", "ERR_INVALID_ARGUMENT", 2)
+    review.observe(
+        "store", "get_items", {"items": [{"issue_allowed": False, "memo": "sensitive"}]}, 3
+    )
+    assert not review.changed
+    assert review.hint("support", "done", {})
+    evidence = review.evidence()
+    assert evidence["client_answers"] == {"object_selection": 1}
+    assert evidence["constraint_observations"] == {"issue_allowed": 3}
+    assert "sensitive" not in str(evidence)

@@ -10,9 +10,15 @@ _PRIORITY = (
     "error",
     "code",
     "id",
-    "customer_id",
-    "card_id",
+    "kind",
+    "amount",
+    "date",
+    "merchant",
+    "currency",
+    "order_id",
     "transaction_id",
+    "card_id",
+    "customer_id",
     "case_id",
     "confirmation_id",
     "path",
@@ -24,10 +30,6 @@ _PRIORITY = (
     "truncated",
     "complete",
     "last4",
-    "amount",
-    "date",
-    "currency",
-    "merchant",
     "name",
     "profile_label",
     "tool_name",
@@ -62,7 +64,7 @@ def _group_matches(result: Any) -> Any:
     return {**result, "matches": matches}
 
 
-def _preview(value: Any, limit: int) -> Any:
+def _preview(value: Any, limit: int, facts: set[str] | None = None) -> Any:
     """Keep whole values when possible. For large tables give each row a share."""
     if len(_json(value)) <= limit:
         return value
@@ -83,7 +85,7 @@ def _preview(value: Any, limit: int) -> Any:
             if left < 24:
                 break
             share = max(180, left // (len(value) - i))
-            item = _preview(row, min(left, share))
+            item = _preview(row, min(left, share), facts)
             left -= len(_json(item)) + 1
             if left < 0:
                 break
@@ -93,13 +95,19 @@ def _preview(value: Any, limit: int) -> Any:
         fields = {}
         left = limit - 2
         keys = [key for key in _PRIORITY if key in value]
+        flags = [k for k in value if k.endswith(("_allowed", "_required")) and k not in keys]
+        keys[5:5] = flags
+        if facts:
+            # Keep comparable fields visible without choosing a match or inferring consent.
+            matches = [k for k, v in value.items() if isinstance(v, str) and v in facts]
+            keys = matches + [k for k in keys if k not in matches]
         keys += [key for key in value if key.endswith("_id") and key not in keys]
-        keys += [key for key in value if key not in _PRIORITY and not key.endswith("_id")]
+        keys += [key for key in value if key not in keys]
         for key in keys:
             budget = left - len(_json(key)) - 2
             if budget < 4:
                 continue
-            part = _preview(value[key], budget)
+            part = _preview(value[key], budget, facts)
             if (key in {"id", "next_cursor"} or key.endswith("_id")) and part != value[key]:
                 continue
             remaining = budget - len(_json(part))
@@ -117,6 +125,7 @@ class _Record:
     long: str
     priority: int
     tool: str
+    repeat_key: str | None
 
 
 class Context:
@@ -127,6 +136,7 @@ class Context:
             raise ValueError("Context needs at least 128 characters")
         self.max_chars = max_chars
         self._records: list[_Record] = []
+        self._client_facts: set[str] = set()
         self._documents: dict[str, tuple[str, list[tuple[int, int, int]]]] = {}
 
     def __len__(self) -> int:
@@ -179,7 +189,28 @@ class Context:
         return None
 
     def add(self, tool: str, args: dict, result: Any, *, projection: dict | None = None) -> None:
-        index = len(self._records) + 1
+        if tool == "ask_client" and isinstance(result, dict) and result.get("status") == "answered":
+            data = result.get("data")
+            if isinstance(data, dict):
+                facts = {
+                    v
+                    for v in data.values()
+                    if isinstance(v, str) and 3 <= len(v) <= 128 and v != "$CURRENT_CUSTOMER"
+                }
+                if facts - self._client_facts:
+                    self._client_facts.update(facts)
+                    # A client can clarify after the read. Update only future summaries.
+                    for i, old in enumerate(self._records):
+                        if old.priority >= 2 and old.tool.startswith(("get_", "read_", "list_")):
+                            row = json.loads(old.raw)
+                            self._records[i] = self._pack(
+                                i + 1, old.tool, row["args"], row["result"], None
+                            )
+        self._records.append(self._pack(len(self._records) + 1, tool, args, result, projection))
+
+    def _pack(
+        self, index: int, tool: str, args: dict, result: Any, projection: dict | None
+    ) -> _Record:
         header = {"index": index, "tool": tool}
         raw = _json({**header, "args": args, "result": result})
         view = raw
@@ -192,13 +223,15 @@ class Context:
             if len(candidate) < len(raw):
                 view, result = candidate, grouped
 
+        read = tool.startswith(("get_", "read_", "list_"))
+
         def fit(limit: int) -> str:
             if len(view) <= limit:
                 return view
             item = {**header, "partial": True, "args": _preview(args, limit // 4)}
             budget = limit - len(_json({**item, "result": None}))
             if budget > 8:
-                item["result"] = _preview(result, budget)
+                item["result"] = _preview(result, budget, self._client_facts if read else None)
             if len(_json(item)) > limit:
                 item.pop("args")
             if len(_json(item)) > limit:
@@ -211,22 +244,36 @@ class Context:
         search = tool.startswith(("file_", "open_tool", "search_")) or tool in {
             "corpus_command",
             "recall",
+            "request_schema",
             "list_systems",
             "list_tools",
             "find_customer",
             "verify_identity",
         }
-        read = tool.startswith(("get_", "read_", "list_"))
         error = (
-            isinstance(result, str) and result.startswith(("Error:", "INVALID_", "UNKNOWN_"))
+            isinstance(result, str)
+            and result.startswith(("Error:", "ERR_", "INVALID_", "UNKNOWN_"))
         ) or (isinstance(result, dict) and "error" in result)
         priority = 0 if search else 2 if read else 3
-        if error:
+        unknown = (
+            tool == "ask_client" and isinstance(result, dict) and result.get("status") == "unknown"
+        )
+        if (
+            read
+            and isinstance(result, dict)
+            and any(isinstance(v, str) and v in self._client_facts for v in result.values())
+        ):
+            priority = 3
+        if error or unknown:
             priority = 1
+        # A repeated page or inconclusive selection must not displace other candidates.
+        repeat_key = None
+        if read or search or unknown:
+            repeat_key = _json([tool, args, result])
         cap = max(self.max_chars - 64, 64)
         brief = fit(min(400, cap))
         long = fit(min(cap, max(500, self.max_chars * 3 // 5)))
-        self._records.append(_Record(raw, brief, long, priority, tool))
+        return _Record(raw, brief, long, priority, tool, repeat_key)
 
     def changes(self, since: int) -> dict:
         """Evidence since the last model request, without rewriting earlier messages."""
@@ -238,7 +285,8 @@ class Context:
     def snapshot(self) -> dict:
         """Leave room for new turns without truncating the latest result to a tiny preview."""
         latest = len(self._records[-1].long) if self._records else 0
-        budget = max(self.max_chars * 2 // 5, latest + self.max_chars // 5)
+        # Deduplication leaves room to append more stable message pairs between snapshots.
+        budget = max(self.max_chars // 3, latest + self.max_chars // 5)
         return json.loads(self.render(limit=budget))
 
     def render(self, *, limit: int | None = None) -> str:
@@ -259,8 +307,20 @@ class Context:
             return (i >= count - 3, item.priority, latest[item.tool] == i, i)
 
         order = sorted(range(count - 1), key=rank, reverse=True)
+        seen = {self._records[-1].repeat_key} if count else set()
+        # Give small business records room for distinguishing fields before search snippets.
+        # Reserve part of the budget for other reads even with many similar candidates.
+        detail_budget = remaining * 3 // 5
         for i in order:
-            text = self._records[i].brief
+            item = self._records[i]
+            if item.repeat_key is not None and item.repeat_key in seen:
+                continue
+            seen.add(item.repeat_key)
+            text = item.brief
+            extra = len(item.long) - len(text)
+            if item.priority >= 2 and len(item.long) <= 2200 and 0 < extra <= detail_budget:
+                text = item.long
+                detail_budget -= extra
             if len(text) + 1 <= remaining:
                 chosen[i] = text
                 remaining -= len(text) + 1

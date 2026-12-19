@@ -10,7 +10,7 @@ from a2a_agent import AgentService
 from bank_agent import BankAgent
 from eval_traces import audit, evaluate, load_operations
 from validate import episode
-from validation import bank, challenge, policy
+from validation import bank, challenge, discovery, policy
 
 
 def call(turn, tool, result, **params):
@@ -93,16 +93,12 @@ def test_grades_not_used_as_predictions(tmp_path):
     assert report["verdict"] == "review"
 
 
-@pytest.mark.parametrize("suite", [bank, challenge])
+@pytest.mark.parametrize("suite", [bank, challenge, discovery])
 def test_replay_and_prefix(monkeypatch, tmp_path, suite):
     monkeypatch.chdir(tmp_path)
 
     def planner(payload):
-        return (
-            policy.scripted(payload)
-            if suite is bank
-            else challenge.scripted(policy.merged(payload))
-        )
+        return policy.scripted(payload) if suite is bank else suite.scripted(policy.merged(payload))
 
     agent = BankAgent(simulate=planner, demo=True)
     service = AgentService(agent)
@@ -116,7 +112,10 @@ def test_replay_and_prefix(monkeypatch, tmp_path, suite):
         for old, new in pairwise(data):
             assert old["tools"] == new["tools"]
             assert old["messages"] == new["messages"][: len(old["messages"])]
-    meta = {"suite": "challenge" if suite is challenge else "standard", "results": results}
+    meta = {
+        "suite": suite.__name__.split(".")[-1] if suite is not bank else "standard",
+        "results": results,
+    }
     (agent.directory / "validation.json").write_text(json.dumps(meta))
     reports = audit(agent.directory)
     assert len(reports) == len(results)

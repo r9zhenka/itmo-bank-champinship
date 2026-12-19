@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from export_cases import decode, read_case
-from validation import bank, challenge
+from validation import bank, challenge, discovery
 
 Obj = dict[str, Any]
 ERRORS = ("INVALID_", "UNKNOWN_", "Error:", "Ошибка", "Банковские операции недоступны.")
@@ -390,7 +390,7 @@ def audit(path: Path) -> list[Obj]:
         simulator = None
         case_info = cases.get(task)
         if case_info:
-            suite = challenge if meta.get("suite") == "challenge" else bank
+            suite = {"challenge": challenge, "discovery": discovery}.get(meta.get("suite"), bank)
             case = next(
                 (c for c in suite.scenarios(case_info["seed"]) if c.name == case_info["case"]), None
             )

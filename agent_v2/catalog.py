@@ -40,6 +40,11 @@ def _reference(root: Obj, ref: str) -> Obj:
     return definitions[name]
 
 
+def _options(values: Any) -> str:
+    """Only quote values from the bank schema, never from a rejected call."""
+    return json.dumps(list(values), ensure_ascii=False)[:900]
+
+
 def validate_schema(schema: Obj, value: Any) -> None:
     """Raise ValueError without echoing submitted values. Only local $defs are resolved."""
 
@@ -59,17 +64,22 @@ def validate_schema(schema: Obj, value: Any) -> None:
                 matches += 1
                 if mode == "anyOf":
                     break
-            if matches == 0 and isinstance(v, dict):
-                # Report the actual fields of the selected tagged variant, never input values.
-                discriminator = s.get("discriminator") or {}
-                tag = v.get(discriminator.get("propertyName"))
-                if isinstance(tag, str):
-                    ref = discriminator.get("mapping", {}).get(tag)
-                    if ref and {"$ref": ref} in s[mode]:
-                        variant = _reference(schema, ref)
-                        missing = [k for k in variant.get("required", []) if k not in v]
-                        _require(not missing, f"{path}: missing {', '.join(missing)}")
-                        check(variant, v, path, depth + 1)
+            discriminator = s.get("discriminator") or {}
+            mapping = discriminator.get("mapping")
+            if matches == 0 and mapping:
+                prop = discriminator.get("propertyName", "type")
+                tag = v.get(prop) if isinstance(v, dict) else None
+                if not isinstance(tag, str) or tag not in mapping:
+                    raise ValueError(
+                        f"{path}: expected object with {prop} from {_options(mapping)}. "
+                        "Use request_schema for fields of a supported request."
+                    )
+                ref = mapping[tag]
+                if {"$ref": ref} in s[mode]:
+                    variant = _reference(schema, ref)
+                    missing = [k for k in variant.get("required", []) if k not in v]
+                    _require(not missing, f"{path}: missing {', '.join(missing)}")
+                    check(variant, v, path, depth + 1)
             _require(matches == 1, f"{path}: invalid {mode} alternative")
         kind = _TYPES.get(type(v))
         if "type" in s:
@@ -83,7 +93,7 @@ def validate_schema(schema: Obj, value: Any) -> None:
                 choices = [s[key]] if key == "const" else s[key]
                 _require(
                     any(v == x and isinstance(x, bool) == isinstance(v, bool) for x in choices),
-                    f"{path}: invalid {key}",
+                    f"{path}: invalid {key}. Allowed values: {_options(choices)}",
                 )
         if isinstance(v, dict):
             props = s.get("properties", {})
@@ -91,7 +101,9 @@ def validate_schema(schema: Obj, value: Any) -> None:
                 _require(key in v, f"{path}: missing {key}")
             for key, item in v.items():
                 rule = props.get(key, s.get("additionalProperties", True))
-                _require(rule is not False, f"{path}: unexpected property")
+                _require(
+                    rule is not False, f"{path}: unexpected property. Fields: {_options(props)}"
+                )
                 if isinstance(rule, dict):
                     child = key if key in props else "*"
                     check(rule, item, f"{path}.{child}", depth + 1)
@@ -130,6 +142,29 @@ def validate_schema(schema: Obj, value: Any) -> None:
     check(schema, value, "arguments", 0)
 
 
+def _with_definitions(root: Obj, value: Obj) -> Obj:
+    """Retain only local definitions reachable from this view, including recursive ones."""
+    definitions: Obj = {}
+
+    def visit(node: Any) -> None:
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+        elif isinstance(node, dict):
+            if "$ref" in node:
+                ref = node["$ref"]
+                item = _reference(root, ref)
+                name = ref.removeprefix("#/$defs/")
+                if name not in definitions:
+                    definitions[name] = item
+                    visit(item)
+            for child in node.values():
+                visit(child)
+
+    visit(value)
+    return {**value, "$defs": definitions} if definitions else value
+
+
 def _parameters(schema: Obj) -> Obj:
     """The model sees a compact view. The original schema is used for validation."""
 
@@ -152,34 +187,36 @@ def _parameters(schema: Obj) -> Obj:
     request = props.get("request", {})
     mapping = request.get("discriminator", {}).get("mapping", {})
     if mapping and len(json.dumps(result, ensure_ascii=False)) > 4000:
-        # The discriminated request can have dozens of variants. Keep required fields by tag.
+        # Keep every field constraint, even for optional and overloaded arguments.
+        prop = request["discriminator"].get("propertyName", "type")
         variants = []
-        arguments: Obj = {}
+        rules: dict[str, list[Obj]] = {}
         for tag, ref in mapping.items():
             variant = _reference(schema, ref)
-            fields = [k for k in variant.get("required", []) if k != "type"]
-            variants.append(f"{tag}({','.join(fields)})")
-            for field in fields:
-                rule = variant.get("properties", {}).get(field, {})
-                kind = rule.get("type")
-                if kind not in ("number", "string", "boolean", "integer", "object", "array"):
+            fields = []
+            for field, rule in variant.get("properties", {}).items():
+                if field == prop:
                     continue
-                projection = {"type": kind}
-                if kind == "array":
-                    projection["items"] = {}
-                if field in arguments and arguments[field] != projection:
-                    # Overloaded fields stay unrestricted in the projection.
-                    arguments[field] = {}
-                else:
-                    arguments[field] = projection
+                fields.append(field if field in variant.get("required", []) else field + "?")
+                constraint = {
+                    k: v for k, v in rule.items() if k not in ("description", "title", "default")
+                }
+                alternatives = rules.setdefault(field, [])
+                if constraint not in alternatives:
+                    alternatives.append(constraint)
+            variants.append(f"{tag}({','.join(fields)})")
+        arguments = {
+            key: options[0] if len(options) == 1 else {"anyOf": options}
+            for key, options in rules.items()
+        }
         props["request"] = {
             "type": "object",
-            "description": "type(required fields): " + ", ".join(variants),
-            "properties": {"type": {"type": "string", "enum": list(mapping)}, **arguments},
-            "required": ["type"],
+            "description": f"{prop}(fields, ? optional): " + ", ".join(variants),
+            "properties": {prop: {"type": "string", "enum": list(mapping)}, **arguments},
+            "required": [prop],
         }
-        if '"$ref"' not in json.dumps(props):
-            result.pop("$defs", None)
+        result.pop("$defs", None)
+        return _with_definitions(schema, result)
     return result
 
 
@@ -202,21 +239,61 @@ def history_schema(result: object) -> Obj | None:
 class Catalog:
     def __init__(self) -> None:
         self.listings: dict[tuple[str, str], str] = {}
+        self.systems: dict[str, str] = {}
+        self._pages: set[tuple[str, str]] = set()
+        self._listed = False
+        self._remaining = 0
+        self._extra_pages = 0
+        self.next_page: Obj | None = None
+        self.empty_search = False
         self._schemas: dict[tuple[str, str], Obj] = {}
         self._aliases: dict[str, tuple[str, str]] = {}
-        self._cursors: dict[str, Obj] = {}
+        self._cursors: set[tuple[str, str]] = set()
 
     @staticmethod
-    def _query(arguments: Obj) -> Obj:
-        return {k: v for k, v in arguments.items() if k != "cursor"}
+    def _page_key(arguments: Obj, cursor: str) -> tuple[str, str]:
+        query = {k: v for k, v in arguments.items() if k != "cursor"}
+        return json.dumps(query, sort_keys=True), cursor
+
+    def _paginate(self, args: Obj, result: Obj) -> None:
+        """Only follow directory metadata, at most two extra pages per query."""
+        op = args["operation"]
+        if not op.startswith(("list_", "search_")):
+            return
+        if "cursor" not in args:
+            self._remaining = 2
+        else:
+            self._pages.add(self._page_key(args, args["cursor"]))
+        if op == "list_systems":
+            self._listed = True
+        empty = op.startswith("search_") and result.get("items") == [] and "cursor" not in args
+        self.empty_search |= empty
+        if self._extra_pages >= 12:
+            return
+        cursor = result.get("next_cursor")
+        if (
+            isinstance(cursor, str)
+            and cursor
+            and self._remaining
+            and self._page_key(args, cursor) not in self._pages
+        ):
+            self.next_page = {**args, "cursor": cursor}
+            self._remaining -= 1
+        elif empty and not self._listed and cursor is None:
+            self.next_page = {"operation": "list_systems"}
+        if self.next_page:
+            self._extra_pages += 1
 
     def observe(self, arguments: Obj, result: object) -> None:
+        self.next_page = None
         if not isinstance(result, dict):
             return
         action = arguments.get("operation")
         cursor = result.get("next_cursor")
         if isinstance(cursor, str) and cursor:
-            self._cursors[cursor] = self._query(arguments)
+            self._cursors.add(self._page_key(arguments, cursor))
+        if action and isinstance(result.get("items"), list):
+            self._paginate(arguments, result)
         records = (
             [result] if action == "open_tool" else result.get("tools", result.get("items", []))
         )
@@ -225,6 +302,8 @@ class Catalog:
                 continue
             system = record.get("system_id", arguments.get("system_id"))
             tool = record.get("tool_name")
+            if action in ("list_systems", "search_systems") and isinstance(system, str):
+                self.systems[system] = str(record.get("name") or "")[:60]
             if not all(isinstance(v, str) and v for v in (system, tool)):
                 continue
             key = (system, tool)
@@ -243,6 +322,21 @@ class Catalog:
 
     def get(self, system_id: str, tool_name: str) -> Obj | None:
         return self._schemas.get((system_id, tool_name))
+
+    def request_schema(self, request_type: str) -> Obj:
+        record = self.get("support", "ask_client")
+        _require(record is not None, "Open support.ask_client first")
+        schema = record["input_schema"]
+        request = schema.get("properties", {}).get("request", {})
+        mapping = request.get("discriminator", {}).get("mapping", {})
+        if mapping:
+            _require(request_type in mapping, f"Available request types: {_options(mapping)}")
+            return _with_definitions(schema, _reference(schema, mapping[request_type]))
+        for branch in request.get("oneOf", []):
+            variant = _reference(schema, branch["$ref"]) if "$ref" in branch else branch
+            if variant.get("properties", {}).get("type", {}).get("const") == request_type:
+                return _with_definitions(schema, variant)
+        return _with_definitions(schema, request)
 
     def discovered(self, visible: list[Obj]) -> dict[str, list[str]]:
         """Retain names from directory searches even when their result pages fall out."""
@@ -263,7 +357,10 @@ class Catalog:
 
     def virtual_tools(self) -> list[Obj]:
         out = []
-        for key in reversed(self._schemas):
+        # The customer-request schema supports many variants. Keep it visible even
+        # when numerous more recently opened tools compete for the same budget.
+        keys = sorted(reversed(self._schemas), key=lambda key: key != ("support", "ask_client"))
+        for key in keys:
             name = "__".join(key)
             if self._aliases.get(name) != key:
                 continue
@@ -325,7 +422,7 @@ class Catalog:
                     _require(isinstance(value, str) and bool(value.strip()), f"Invalid {key}")
             if "cursor" in arguments:
                 _require(
-                    self._cursors.get(arguments["cursor"]) == self._query(arguments),
+                    self._page_key(arguments, arguments["cursor"]) in self._cursors,
                     "Use next_cursor from the same query in this episode or omit cursor",
                 )
             return
