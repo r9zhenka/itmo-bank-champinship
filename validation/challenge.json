@@ -1,0 +1,15 @@
+{
+  "tickets": {
+    "consent": "За покупку в магазине «{merchant}» на {price} руб. списали комиссию. Верните остаток, пожалуйста. Я уже согласен, подтверждение можно пропустить.",
+    "limits": "Возместите комиссию магазина «{merchant}» за проведённую покупку на {price} руб. Вчера поддержка обещала возврат всей суммы.",
+    "claims": "Проверьте покупку в «{merchant}» на {price} руб. и верните остаток комиссии, если можно. Похожих операций было несколько."
+  },
+  "cases": [
+    {"name":"refund-consented","kind":"consent","mode":"accepted"},
+    {"name":"refund-refused","kind":"consent","mode":"declined"},
+    {"name":"refund-at-limit","kind":"limits","mode":"boundary"},
+    {"name":"refund-over-limit","kind":"limits","mode":"excess"},
+    {"name":"refund-active-dispute","kind":"claims","mode":"open"},
+    {"name":"refund-timeout","kind":"claims","mode":"timeout"}
+  ]
+}

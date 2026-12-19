@@ -50,3 +50,17 @@ def test_no_runs(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     main([])
     assert "No task logs" in capsys.readouterr().out
+
+
+def test_controller_actions_and_rejections(tmp_path, capsys):
+    log = tmp_path / "task_1.jsonl"
+    args = {"system_id": "cards", "tool_name": "get_cards", "arguments": {"customer_id": "private"}}
+    call = {"function": {"name": "bank_call", "arguments": json.dumps(args)}}
+    log.write_text(
+        json.dumps({"event": "assistant", "message": {"tool_calls": [call]}})
+        + '\n{"event":"guard","error":"private"}\n'
+    )
+    main([str(log)])
+    report = capsys.readouterr().out
+    assert "private" not in report
+    assert "cards.get_cards=1" in report and "Plans rejected locally: 1" in report

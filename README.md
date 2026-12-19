@@ -1,7 +1,14 @@
 # Чемпионат ИИ-агентов банковской поддержки
 
-**[Запуск прототипа Bank Flash на Train](TRAIN.md)** — `uv run --frozen python bank_agent.py`.
-Используется DeepSeek V4.1 Flash 1214 через OpenRouter и Relace Prime.
+**[Локальная проверка Bank Flash V2](TRAIN.md#локальная-проверка)** запускается без ключа командой
+`uv run --frozen python validate.py`. Есть [базовый набор](validation/scenarios.json) и [возвраты комиссий](validation/challenge.json).
+Для второго используй `--suite challenge`. Локальная проверка сохранённых трейсов
+описана в [инструкции по оценке](TRAIN.md#оценка-трейсов).
+
+**[Запуск Bank Flash на Train](TRAIN.md)** выполняется командой `uv run --frozen python bank_agent.py`.
+По умолчанию используется DeepSeek V4.1 Flash 1214 через Relace Prime.
+Для GPT-6 Luna через OpenRouter с ключом OpenAI запусти
+`BANK_MODEL=luna uv run --frozen python bank_agent.py`.
 Далее идёт документация организаторов к исходному примеру `my_agent.py`.
 
 Создайте ИИ-агента, который самостоятельно обрабатывает обращения клиентов виртуального банка. Цель агента — решить как можно больше тикетов клиентов, соблюдая банковские регламенты.

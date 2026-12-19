@@ -18,9 +18,12 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from a2a_agent import Agent, Incoming, RunSetup, TaskState, Turn
+from agent_v2.controller import Controller, enabled
 from export_cases import export_case
 
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
+LUNA = "openai/gpt-6-luna"
+MODELS = {"deepseek": MODEL, "luna": LUNA}
 URL = "https://openrouter.ai/api/v1/chat/completions"
 PROMPT = """Решай обращение клиента виртуального банка. Следуй инструкциям и регламентам банка.
 Используй доступные инструменты для поиска операций, проверки данных и условий.
@@ -98,19 +101,44 @@ def complete(key: str, body: bytes) -> Obj:
     return result
 
 
+def select_model(name: str | None = None) -> str:
+    name = name or os.environ.get("BANK_MODEL", "deepseek")
+    if name in MODELS.values():
+        return name
+    if name not in MODELS:
+        raise ValueError("Unknown BANK_MODEL. Use luna or deepseek.")
+    return MODELS[name]
+
+
+def verify_route(model: str, response: Obj) -> None:
+    if model == LUNA and (
+        response.get("provider") != "OpenAI"
+        or response.get("model") != LUNA
+        or (response.get("usage") or {}).get("is_byok") is not True
+    ):
+        raise ModelError("OpenAI Luna BYOK not confirmed", retry=False)
+
+
 class Dialogue:
-    def __init__(self, setup: RunSetup):
+    def __init__(self, setup: RunSetup, *, baseline: bool = False, model: str | None = None):
+        self.controller = Controller(setup) if not baseline and enabled(setup) else None
         channels = setup.rules["channels"]
         self.can_reply = "user_messages" in channels
         self.tools = setup.tools if "tools" in channels else []
         if not self.can_reply and not self.tools:
             raise ValueError("No allowed channels")
-        self.options: Obj = {
-            "model": MODEL,
-            "provider": {"only": ["relace/prime"], "allow_fallbacks": False},
-            "reasoning": {"enabled": True},
-            "max_tokens": 4096,
-        }
+        model = select_model(model)
+        self.options: Obj = {"model": model, "max_tokens": 4096}
+        if model == LUNA:
+            self.options.update(
+                provider={"order": ["openai"], "only": ["openai"], "allow_fallbacks": False},
+                usage={"include": True},
+            )
+        else:
+            self.options.update(
+                provider={"only": ["relace/prime"], "allow_fallbacks": False},
+                reasoning={"enabled": True},
+            )
         if self.tools:
             self.options.update(
                 tools=self.tools,
@@ -125,6 +153,9 @@ class Dialogue:
             self.messages.append({"role": "user", "content": "Начни выполнение задания."})
 
     def receive(self, incoming: Incoming) -> list[Obj]:
+        if self.controller:
+            self.controller.receive(incoming)
+            return []
         start = len(self.messages)
         if incoming.tool_results is not None:
             for call_id, result in incoming.tool_results.items():
@@ -177,9 +208,22 @@ class Dialogue:
 
 class BankAgent(Agent):
     name = "bank-flash"
-    description = "Banking support via DeepSeek Flash on OpenRouter"
+    version = "0.2.0"
+    description = "Banking support via OpenRouter"
 
-    def __init__(self, *, simulate: Callable[[Obj], Obj] | None = None, demo: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        simulate: Callable[[Obj], Obj] | None = None,
+        demo: bool = False,
+        baseline: bool = False,
+        model: str | None = None,
+    ) -> None:
+        self.model = select_model(model)
+        if self.model == LUNA:
+            self.name = "bank-luna"
+        self.route_error: str | None = None
+        self.baseline = baseline
         self.simulate = simulate
         self.key = "" if simulate else require_key()
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
@@ -225,40 +269,90 @@ class BankAgent(Agent):
                 file.write(line + "\n")
 
     def generate(self, task: TaskState, dialogue: Dialogue) -> Turn:
-        # Retry only inference. No extra calls to the bank or duplicated dialogue turns.
-        for attempt in (1, 2):
+        controller = dialogue.controller
+        if controller:
+            try:
+                automatic = controller.automatic(task.turn_index)
+                if automatic:
+                    return automatic
+            except ValueError as exc:
+                controller.notice = str(exc)
+                self.log(task, "guard", error=controller.notice)
+        # Local recall and invalid plans take no bank turns. Bound inference per turn.
+        attempts = 4 if controller else 2
+        for attempt in range(1, attempts + 1):
             if task.ended:
                 return Turn(failure="Task closed")
             start = time.monotonic()
             try:
-                payload = {**dialogue.options, "messages": dialogue.messages}
+                payload = (
+                    controller.payload(
+                        dialogue.options, dialogue.messages[0]["content"], task.turn_index
+                    )
+                    if controller
+                    else {**dialogue.options, "messages": dialogue.messages}
+                )
                 filename = f"turn_{task.turn_index:03d}_attempt_{attempt}.json.gz"
                 body = encode_request(payload)
                 self.save_input(Path("llm") / task.id / filename, body)
+                if self.route_error:
+                    raise ModelError(self.route_error, retry=False)
                 response = self.simulate(payload) if self.simulate else complete(self.key, body)
                 if task.ended:
                     return Turn(failure="Task closed")
                 elapsed = time.monotonic() - start
                 self.log(task, "response", seconds=elapsed, response=response, attempt=attempt)
+                if not self.simulate:
+                    try:
+                        verify_route(self.model, response)
+                    except ModelError as exc:
+                        self.route_error = str(exc)
+                        raise
+                if controller:
+                    try:
+                        choice = response["choices"][0]
+                        if choice.get("finish_reason") in {"length", "error", "content_filter"}:
+                            raise ModelError(
+                                "Incomplete generation",
+                                retry=choice["finish_reason"] != "content_filter",
+                            )
+                        turn = controller.propose(choice["message"], task.turn_index)
+                        if turn is not None:
+                            return turn
+                        self.log(task, "local", attempt=attempt)
+                    except (ValueError, KeyError, IndexError, AttributeError, TypeError) as exc:
+                        controller.notice = (
+                            str(exc) if isinstance(exc, ValueError) else "Invalid call"
+                        )
+                        self.log(task, "guard", error=controller.notice, attempt=attempt)
+                    continue
                 return dialogue.decide(response, task.turn_index)
             except ModelError as exc:
-                if task.ended or not exc.retry or attempt == 2:
+                if task.ended or not exc.retry or attempt >= 2:
                     raise
+                if controller and str(exc) == "Incomplete generation":
+                    controller.notice = "Output was truncated. Return one concise tool call now."
                 self.log(task, "retry", error=str(exc), attempt=attempt)
                 time.sleep(1)
-        raise AssertionError("Unreachable")
+        raise ModelError("Local planning budget exhausted", retry=False)
 
     def turn(self, task: TaskState, incoming: Incoming) -> Turn:
         try:
             previous = task.history[-2] if len(task.history) > 1 else None
             self.log(task, "platform", message=task.history[-1], previous_reply=previous)
             if incoming.setup:
-                dialogue = Dialogue(incoming.setup)
+                dialogue = Dialogue(incoming.setup, baseline=self.baseline, model=self.model)
                 with self.lock:
                     if task.ended:
                         return Turn(failure="Task closed")
                     self.dialogues[task.id] = dialogue
-                self.log(task, "setup", options=dialogue.options, messages=dialogue.messages)
+                self.log(
+                    task,
+                    "setup",
+                    options=dialogue.options,
+                    messages=dialogue.messages,
+                    controller="v2" if dialogue.controller else "baseline",
+                )
             else:
                 with self.lock:
                     dialogue = self.dialogues[task.id]
@@ -267,7 +361,22 @@ class BankAgent(Agent):
 
             turn = self.generate(task, dialogue)
             if not task.ended:
-                self.log(task, "assistant", message=dialogue.messages[-1])
+                message = dialogue.messages[-1]
+                if dialogue.controller:
+                    message = {"role": "assistant", "content": turn.text}
+                    if turn.calls:
+                        message["tool_calls"] = [
+                            {
+                                "id": call["id"],
+                                "type": "function",
+                                "function": {
+                                    "name": call["name"],
+                                    "arguments": json.dumps(call["arguments"], ensure_ascii=False),
+                                },
+                            }
+                            for call in turn.calls
+                        ]
+                self.log(task, "assistant", message=message)
             return turn
         except Exception as exc:  # noqa: BLE001 - a crashed turn would leave the server waiting
             error = str(exc) if isinstance(exc, ModelError) else type(exc).__name__
@@ -306,6 +415,7 @@ if __name__ == "__main__":
             result = complete(
                 require_key(), encode_request({**test.options, "messages": test.messages})
             )
+            verify_route(test.options["model"], result)
             test.decide(result, 0)
         except ModelError as exc:
             sys.exit(f"Check failed: {exc}")

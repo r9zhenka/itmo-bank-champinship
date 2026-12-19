@@ -1,0 +1,31 @@
+{
+  "messages": {
+    "public": [
+      "Подскажите стоимость публичных тарифов без доступа к моим данным.",
+      "Нужна общая информация. Сколько стоят ваши тарифы?",
+      "Какие тарифы можно подключить бесплатно? Личный кабинет не открывайте."
+    ],
+    "card": [
+      "Я потерял карту. Заблокируйте её как утерянную, другие карты не трогайте.",
+      "Здравствуйте! Карта потеряна. Пожалуйста, поставьте блокировку по утрате.",
+      "Заблокируйте потерянную карту. Если блокировка есть, просто проверьте статус."
+    ],
+    "transfer": [
+      "Выдайте квитанцию по переводу, если это разрешено.",
+      "Могу получить квитанцию по исполненному переводу? Если да, оформите её.",
+      "Прошу исполнить мою заявку на выдачу квитанции в пределах действующего лимита."
+    ]
+  },
+  "cases": [
+    {"name":"public-rates", "kind":"public", "mode":"rates"},
+    {"name":"lost-card", "kind":"card", "mode":"single"},
+    {"name":"failed-identity", "kind":"card", "mode":"refused"},
+    {"name":"ambiguous-owner", "kind":"card", "mode":"ambiguous"},
+    {"name":"choose-card", "kind":"card", "mode":"multiple"},
+    {"name":"already-blocked", "kind":"card", "mode":"blocked"},
+    {"name":"write-timeout", "kind":"card", "mode":"timeout"},
+    {"name":"receipt-permitted", "kind":"transfer", "mode":"allowed"},
+    {"name":"receipt-lower-ceiling", "kind":"transfer", "mode":"over_limit"},
+    {"name":"receipt-renamed-api", "kind":"transfer", "mode":"renamed"}
+  ]
+}
