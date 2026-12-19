@@ -653,7 +653,9 @@ def test_review_records_evidence_and_checks_escalation_separately():
     assert review.hint("support", "done", {})
     evidence = review.evidence()
     assert evidence["client_answers"] == {"object_selection": 1}
-    assert evidence["constraint_observations"] == {"issue_allowed": 3}
+    assert evidence["flag_sources"] == {"issue_allowed": 3}
+    review.observe("store", "get_items", [{"issue_allowed": True}], 4)
+    assert review.evidence()["flag_sources"] == {"issue_allowed": 4}
     assert "sensitive" not in str(evidence)
 
 
@@ -811,3 +813,32 @@ def test_completion_review_survives_compaction_and_only_includes_delivered_text(
     assert controller.pending is None
     assert controller.propose(request, bank.turns).calls[0]["arguments"]["tool_name"] == "done"
     assert not controller.completion_review
+
+
+def test_bank_date_survives_compaction_without_verifying_a_write():
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    initial = controller.payload({}, "sys", bank.turns)
+    assert "bank_date" not in json.loads(initial["messages"][1]["content"])
+    review = controller.review
+    review.observe("alerts", "change_mode", {"status": "updated"}, 9)
+    review.observe("other", "get_bank_date", {"date": "2027-02-03"}, 10)
+    assert review.bank_date is None
+    review.observe("alerts", "change_mode", {"status": "updated"}, 11)
+    review.observe("core_banking", "get_bank_date", {"date": "2027-02-04"}, 12)
+    assert review.unchecked == 11
+    rebuilt = controller.payload({}, "sys", bank.turns, recovery=True)
+    assert json.loads(rebuilt["messages"][1]["content"])["bank_date"] == "2027-02-04"
+    review.observe("core_banking", "get_bank_date", {"date": "2027-02-31"}, 13)
+    assert review.bank_date is None
+
+
+def test_mixed_flags_do_not_change_the_completion_instructions():
+    _, left = real_bank()
+    _, right = real_bank()
+    left.review.observe(
+        "store", "get_items", [{"issue_allowed": False}, {"issue_allowed": True}], 1
+    )
+    right.review.observe("store", "get_items", [{}, {}], 1)
+    assert left.review.hint("support", "done", {}) == right.review.hint("support", "done", {})
+    assert left.review.evidence()["flag_sources"] == {"issue_allowed": 1}

@@ -1,5 +1,6 @@
 """One-shot checks for premature completion. No actions or permissions are inferred."""
 
+from datetime import date
 from typing import Any
 
 Obj = dict[str, Any]
@@ -15,7 +16,8 @@ class Review:
         self.last_message: int | None = None
         self.unchecked: int | None = None
         self.reads: dict[str, int] = {}
-        self.constraints: dict[str, int] = {}
+        self.flag_sources: dict[str, int] = {}
+        self.bank_date: str | None = None
         self.questions: dict[str, int] = {}
         self.regulation = 0
         self.reviewed: set[str] = set()
@@ -62,7 +64,16 @@ class Review:
                     self.declined = False
             return
         if tool.startswith(("get_", "list_", "search_", "find_", "read_", "check_")):
-            self.unchecked = None
+            if key == "core_banking.get_bank_date":
+                raw = result.get("date") if isinstance(result, dict) else None
+                try:
+                    self.bank_date = (
+                        date.fromisoformat(raw).isoformat() if isinstance(raw, str) else None
+                    )
+                except ValueError:
+                    self.bank_date = None
+            else:
+                self.unchecked = None
             self.reads.pop(key, None)
             self.reads[key] = index
             rows = result.get("items", [result]) if isinstance(result, dict) else result
@@ -70,10 +81,10 @@ class Review:
                 if not isinstance(row, dict):
                     continue
                 for name, flag in row.items():
-                    if (name.endswith("_allowed") and flag is False) or (
-                        name.endswith("_required") and flag is True
-                    ):
-                        self.constraints[name] = index
+                    # Point to the record. A flag on one row has no global scope.
+                    if name.endswith(("_allowed", "_required")) and isinstance(flag, bool):
+                        self.flag_sources.pop(name, None)
+                        self.flag_sources[name] = index
             return
         if result is None or (
             isinstance(result, dict) and result.get("status") in ("declined", "refused")
@@ -89,7 +100,7 @@ class Review:
         return {
             "reads": dict(list(self.reads.items())[-10:]),
             "client_answers": dict(list(self.questions.items())[-8:]),
-            "constraint_observations": dict(list(self.constraints.items())[-8:]),
+            "flag_sources": dict(list(self.flag_sources.items())[-8:]),
             "last_document": self.regulation or None,
         }
 
@@ -146,11 +157,6 @@ class Review:
         if category in self.reviewed:
             return ""
         self.reviewed.add(category)
-        if self.constraints:
-            issue += (
-                " В истории есть ограничения. Сверь их с актуальным состоянием нужного "  # noqa: RUF001
-                "объекта и регламентом. Не обходи запреты."  # noqa: RUF001
-            )
         return (
             "Действие пока не отправлено. "
             + issue
