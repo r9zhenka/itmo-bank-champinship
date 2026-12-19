@@ -1,5 +1,6 @@
 """Exercise A2A and HTTP serialization without contacting OpenRouter."""
 
+import gzip
 import json
 from io import BytesIO
 
@@ -9,6 +10,7 @@ from client import (
     exchange,
     last_parts,
     opening,
+    post,
     results_message,
     send_to,
     serving_service,
@@ -42,6 +44,10 @@ def test_round_trip(monkeypatch, tmp_path):
         assert request.full_url == bank_agent.URL
         assert request.get_header("Authorization") == "Bearer sk-local-fake"
         assert timeout > 0
+        folder = agent.directory / "inputs" / "llm" / "task_1"
+        snapshot = folder / f"turn_{len(requests):03d}_attempt_1.json.gz"
+        assert gzip.decompress(snapshot.read_bytes()) == request.data
+        assert snapshot.stat().st_mode & 0o077 == 0
         requests.append(json.loads(request.data))
         return BytesIO(json.dumps({"choices": [{"message": next(replies)}]}).encode())
 
@@ -58,6 +64,10 @@ def test_round_trip(monkeypatch, tmp_path):
         stream(port, send_to(first, end_message("done", {"xyz": "final result"})))
 
     assert not agent.dialogues
+    snapshots = sorted((agent.directory / "inputs" / "a2a").glob("*.json"))
+    assert len(snapshots) == 4
+    assert json.loads(snapshots[0].read_bytes())["params"] == opening()
+    assert b"final result" in snapshots[-1].read_bytes()
     assert requests[0]["provider"] == {"only": ["relace/prime"], "allow_fallbacks": False}
     assert requests[0]["reasoning"] == {"enabled": True}
     assert requests[0]["parallel_tool_calls"] is False
@@ -74,8 +84,8 @@ def test_no_user_channel(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-local-fake")
 
-    def invalid_answer(key, payload):
-        assert key and payload["tool_choice"] == "required"
+    def invalid_answer(key, body):
+        assert key and json.loads(body)["tool_choice"] == "required"
         return {"choices": [{"message": {"content": "no tool"}}]}
 
     monkeypatch.setattr(bank_agent, "complete", invalid_answer)
@@ -109,6 +119,12 @@ def test_demo_offline(monkeypatch, tmp_path):
     ]
     assert rows[5]["message"]["tool_call_id"] == "demo_call"
     assert rows[-1]["reason"] == "done"
+    assert rows[4]["previous_reply"]["role"] == "agent"
+    assert rows[-1]["previous_reply"]["parts"][0]["text"] == "Обращение DEMO-17 в работе."
+    case = json.loads((agent.directory / "task_1.case.json").read_text())
+    assert case["operations"][0]["result"] == {"status": "in_progress"}
+    assert case["customer_fields"] == []
+    assert (agent.directory / "task_1.jsonl").stat().st_mode & 0o077 == 0
 
 
 def test_env_key_and_unauthorized(monkeypatch, tmp_path):
@@ -153,6 +169,12 @@ def test_retry_then_tool(monkeypatch, tmp_path):
     agent = bank_agent.BankAgent()
     assert "DEMO-17" in demo_bank.run(agent)
     assert len(requests) == 3 and requests[0] == requests[1]
+    folder = agent.directory / "inputs" / "llm" / "task_1"
+    assert len(list(folder.glob("*.gz"))) == 3
+    assert (
+        json.loads(gzip.decompress((folder / "turn_000_attempt_2.json.gz").read_bytes()))
+        == requests[1]
+    )
     log = (agent.directory / "task_1.jsonl").read_text()
     assert '"event": "retry"' in log and "429" in log and "private" not in log
     assert log.count('"event": "assistant"') == 2
@@ -179,3 +201,18 @@ def test_bad_arguments_never_reach_platform(monkeypatch, tmp_path):
     assert "Missing required tool argument" in log
     assert '"event": "assistant"' not in log
     assert log.count('"event": "retry"') == 1
+
+
+def test_raw_input_before_parsing_and_no_http_secrets(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-secret")
+    agent = bank_agent.BankAgent()
+    headers = {"Authorization": "Bearer header-secret", "Cookie": "session=private"}
+    raw = b'  {"jsonrpc":"2.0", "id":7, "method":"tasks/cancel","extra":[1,2]}\n'
+    with serving_service(agent) as (port, _, _):
+        post(port, raw, headers)
+        post(port, b"not-json-\xff", headers)
+        post(port, b'{"key":"sk-test-secret"}', headers)
+    files = list((agent.directory / "inputs" / "a2a").glob("*.json"))
+    assert all(f.stat().st_mode & 0o077 == 0 for f in files)
+    assert {f.read_bytes() for f in files} == {raw, b"not-json-\xff", b'{"key":"[REDACTED]"}'}

@@ -209,6 +209,8 @@ class AgentService:
         public_url: str | None = None,
     ) -> None:
         self._agent = agent
+        # Optional local capture. Never pass HTTP credentials to a recorder.
+        self.record_input = getattr(agent, "record_input", None)
         self._idle_timeout = idle_timeout
         self._heartbeat_interval = heartbeat_interval
         self._public_url = public_url
@@ -546,6 +548,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _read_request(self) -> dict[str, Any]:
         """Parse the request body; an empty or unparsable body is a parse error."""
         raw = self._read_raw()
+        if self._service.record_input is not None:
+            self._service.record_input(raw)
         if not raw:
             msg = "empty request body"
             raise ValueError(msg)

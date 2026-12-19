@@ -1,5 +1,6 @@
 """Local Banking Championship agent. Run with python bank_agent.py."""
 
+import gzip
 import json
 import os
 import sys
@@ -17,6 +18,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from a2a_agent import Agent, Incoming, RunSetup, TaskState, Turn
+from export_cases import export_case
 
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
 URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -33,6 +35,10 @@ PROMPT = """Решай обращение клиента виртуальног�
 из документов клиента. Сообщай только подтверждённые результаты, отвечай на языке клиента."""  # noqa: RUF001
 Obj = dict[str, Any]
 TRANSIENT = {408, 429, 500, 502, 503, 504, 529}
+
+
+def private_log(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
 
 
 def api_key() -> str:
@@ -69,10 +75,14 @@ def provider_error(code: object) -> ModelError:
     return ModelError(f"OpenRouter {status or 'error'}", retry=status in TRANSIENT)
 
 
-def complete(key: str, payload: Obj) -> Obj:
+def encode_request(payload: Obj) -> bytes:
+    return json.dumps(payload, ensure_ascii=False).encode()
+
+
+def complete(key: str, body: bytes) -> Obj:
     request = Request(
         URL,
-        data=json.dumps(payload, ensure_ascii=False).encode(),
+        data=body,
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
     try:
@@ -180,6 +190,27 @@ class BankAgent(Agent):
         self.dialogues: dict[str, Dialogue] = {}
         self.lock = Lock()
 
+    def save_input(self, relative: Path, body: bytes) -> None:
+        """Snapshot just the body. A full disk must not interrupt an episode."""
+        path = self.directory / "inputs" / relative
+        if self.key:
+            body = body.replace(self.key.encode(), b"[REDACTED]")
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open(path, "xb", opener=private_log) as file:
+                if path.suffix == ".gz":
+                    with gzip.GzipFile(fileobj=file, mode="wb", compresslevel=1) as archive:
+                        archive.write(body)
+                else:
+                    file.write(body)
+        except OSError as exc:
+            print(f"Input snapshot failed: {path} ({type(exc).__name__})", file=sys.stderr)
+
+    def record_input(self, raw: bytes) -> None:
+        """Called before A2A validation, including for malformed payloads and cancellations."""
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
+        self.save_input(Path("a2a") / f"{stamp}-{uuid4().hex[:8]}.json", raw)
+
     def log(self, task: TaskState, event: str, **data: Any) -> None:
         now = datetime.now(UTC).isoformat()
         row = {"time": now, "task": task.id, "turn": task.turn_index, "event": event, **data}
@@ -190,7 +221,7 @@ class BankAgent(Agent):
             if task.ended and event != "end":
                 return
             path = self.directory / f"{task.id}.jsonl"
-            with path.open("a", encoding="utf-8") as file:
+            with open(path, "a", encoding="utf-8", opener=private_log) as file:
                 file.write(line + "\n")
 
     def generate(self, task: TaskState, dialogue: Dialogue) -> Turn:
@@ -201,7 +232,10 @@ class BankAgent(Agent):
             start = time.monotonic()
             try:
                 payload = {**dialogue.options, "messages": dialogue.messages}
-                response = self.simulate(payload) if self.simulate else complete(self.key, payload)
+                filename = f"turn_{task.turn_index:03d}_attempt_{attempt}.json.gz"
+                body = encode_request(payload)
+                self.save_input(Path("llm") / task.id / filename, body)
+                response = self.simulate(payload) if self.simulate else complete(self.key, body)
                 if task.ended:
                     return Turn(failure="Task closed")
                 elapsed = time.monotonic() - start
@@ -216,7 +250,8 @@ class BankAgent(Agent):
 
     def turn(self, task: TaskState, incoming: Incoming) -> Turn:
         try:
-            self.log(task, "platform", message=task.history[-1])
+            previous = task.history[-2] if len(task.history) > 1 else None
+            self.log(task, "platform", message=task.history[-1], previous_reply=previous)
             if incoming.setup:
                 dialogue = Dialogue(incoming.setup)
                 with self.lock:
@@ -245,8 +280,13 @@ class BankAgent(Agent):
         with self.lock:
             self.dialogues.pop(task.id, None)
         # run_end can contain the final tool result and never goes through turn().
-        self.log(task, "end", reason=reason, last_message=task.history[-1])
+        previous = task.history[-2] if len(task.history) > 1 else None
+        self.log(task, "end", reason=reason, last_message=task.history[-1], previous_reply=previous)
         print(f"{task.id}: {reason}, {task.turn_index} turns", file=sys.stderr)
+        try:
+            export_case(self.directory / f"{task.id}.jsonl")
+        except Exception as exc:  # noqa: BLE001 - reporting must not fail an episode
+            print(f"{task.id}: case export failed ({type(exc).__name__})", file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -263,7 +303,9 @@ if __name__ == "__main__":
         }
         test = Dialogue(RunSetup("Call ping once.", [tool], {"channels": ["tools"]}, "Ping"))
         try:
-            result = complete(require_key(), {**test.options, "messages": test.messages})
+            result = complete(
+                require_key(), encode_request({**test.options, "messages": test.messages})
+            )
             test.decide(result, 0)
         except ModelError as exc:
             sys.exit(f"Check failed: {exc}")
