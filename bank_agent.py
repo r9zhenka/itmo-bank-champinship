@@ -331,8 +331,14 @@ class BankAgent(Agent):
                         turn = controller.propose(choice["message"], task.turn_index)
                         if turn is not None:
                             return turn
-                        lookups += 1
-                        self.log(task, "local", attempt=attempt)
+                        # The one-shot completion check consumes inference, not a recall.
+                        if not controller.completion_review:
+                            lookups += 1
+                        self.log(
+                            task,
+                            "completion_review" if controller.completion_review else "local",
+                            attempt=attempt,
+                        )
                         recovery = recovery or lookups >= 3
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError) as exc:
                         controller.notice = (

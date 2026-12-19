@@ -10,7 +10,7 @@ from a2a_agent import AgentService
 from bank_agent import BankAgent
 from eval_traces import audit, evaluate, load_operations
 from validate import episode
-from validation import bank, challenge, discovery, policy
+from validation import bank, challenge, completion, discovery, policy
 
 
 def call(turn, tool, result, **params):
@@ -93,7 +93,7 @@ def test_grades_not_used_as_predictions(tmp_path):
     assert report["verdict"] == "review"
 
 
-@pytest.mark.parametrize("suite", [bank, challenge, discovery])
+@pytest.mark.parametrize("suite", [bank, challenge, discovery, completion])
 def test_replay_and_prefix(monkeypatch, tmp_path, suite):
     monkeypatch.chdir(tmp_path)
 
@@ -187,3 +187,47 @@ def test_unresolved_selection_and_private_diagnostics(tmp_path):
         {"turn": 3, "event": "error", "category": "planning_exhausted"}
     ]
     assert "secret" not in json.dumps(report)
+
+
+def test_selection_risks_use_bank_ids_and_outer_confirmation_target():
+    ops = [
+        call(
+            1,
+            "payments.get_transactions",
+            [{"id": "a", "order_id": "first"}, {"id": "b", "order_id": "second"}],
+        ),
+        call(
+            2,
+            "support.ask_client",
+            {
+                "request_type": "transaction_selection",
+                "status": "answered",
+                "data": {"id": "selection", "receipt": "second"},
+            },
+        ),
+        call(3, "payments.get_transaction_details", "ERR_NOT_FOUND", transaction_id="selection"),
+        call(
+            4,
+            "support.ask_client",
+            {"status": "declined"},
+            request={"type": "operation_confirmation"},
+            transaction_id="a",
+        ),
+        call(
+            5,
+            "support.ask_client",
+            {"status": "confirmed"},
+            request={"type": "operation_confirmation"},
+            transaction_id="b",
+        ),
+        call(6, "support.done", "###STOP###"),
+    ]
+    result = evaluate(ops)
+    assert result["reported_tool_errors"] == 1
+    assert [
+        (f["turn"], f["related_turn"])
+        for f in result["findings"]
+        if f["rule"] in ("selection_id_as_transaction", "confirmation_order_mismatch")
+    ] == [(3, 2), (4, 2)]
+    ops[0]["result"].append({"id": "selection", "order_id": "second"})
+    assert not any(f["related_turn"] == 2 for f in evaluate(ops)["findings"])

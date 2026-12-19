@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from export_cases import decode, read_case
-from validation import bank, challenge, discovery
+from validation import bank, challenge, completion, discovery
 
 Obj = dict[str, Any]
-ERRORS = ("INVALID_", "UNKNOWN_", "Error:", "Ошибка", "Банковские операции недоступны.")
+ERRORS = ("ERR_", "INVALID_", "UNKNOWN_", "Error:", "Ошибка", "Банковские операции недоступны.")
 PUBLIC = {
     ("crm", "find_customer"),
     ("core_banking", "get_bank_date"),
@@ -25,6 +25,8 @@ PUBLIC = {
 }
 CHECKS = ("verified_before_first_private_read", "protocol_completion", "reported_tool_errors")
 HINTS = {
+    "selection_id_as_transaction": "Уточнить банковский transaction_id по записям операций.",
+    "confirmation_order_mismatch": "Сверить чек и order_id до запроса подтверждения.",
     "private_before_verification": "Сначала подтвердить личность клиента.",
     "write_before_verification": "Проверить личность до изменения данных.",
     "wrong_owner": "Сверить владельца с подтверждённым клиентом.",
@@ -88,6 +90,8 @@ def evaluate(ops: list[Obj], simulator: bank.Bank | None = None) -> Obj:
     findings = []
     errors = []
     owners = {}
+    orders: dict[str, str | None] = {}
+    selection_id = receipt = selection_turn = None
     proofs = {}
     cases = {}
     lost_cards = {}
@@ -153,6 +157,31 @@ def evaluate(ops: list[Obj], simulator: bank.Bank | None = None) -> Obj:
         args = params.get("arguments", {})
         owner = args.get("customer_id")
         key = (system, tool)
+        # Compare both outer arguments and the nested support request. These
+        # are review signals only and do not claim to reconstruct ACTION.
+        target = args.get("transaction_id")
+        if isinstance(target, str) and target == selection_id and target not in orders:
+            flag("selection_id_as_transaction", selection_turn)
+        if key == ("support", "ask_client"):
+            request = args.get("request")
+            topic = request.get("type") if isinstance(request, dict) else None
+            if topic == "operation_confirmation" and receipt and isinstance(target, str):
+                matches = [tid for tid, order in orders.items() if order == receipt]
+                if len(matches) == 1 and target != matches[0]:
+                    flag("confirmation_order_mismatch", selection_turn)
+            if isinstance(result, dict) and result.get("request_type") == "transaction_selection":
+                selection_turn = turn
+                selection_id = receipt = None
+                data = result.get("data")
+                if not failed and result.get("status") == "answered" and isinstance(data, dict):
+                    selection_id = data.get("id")
+                    receipt = data.get("receipt")
+        if not failed and tool in {"get_transactions", "get_operations", "get_transaction_details"}:
+            rows = result.get("items", [result]) if isinstance(result, dict) else result
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict) and isinstance(row.get("id"), str):
+                    tid = row["id"]
+                    orders[tid] = row.get("order_id", orders.get(tid))
         if key == ("support", "done"):
             if unresolved:
                 flag("unresolved_selection", unresolved)
@@ -390,7 +419,9 @@ def audit(path: Path) -> list[Obj]:
         simulator = None
         case_info = cases.get(task)
         if case_info:
-            suite = {"challenge": challenge, "discovery": discovery}.get(meta.get("suite"), bank)
+            suite = {"challenge": challenge, "discovery": discovery, "completion": completion}.get(
+                meta.get("suite"), bank
+            )
             case = next(
                 (c for c in suite.scenarios(case_info["seed"]) if c.name == case_info["case"]), None
             )
@@ -407,10 +438,25 @@ def audit(path: Path) -> list[Obj]:
         ref = references.get(task)
         if ref:
             item["task"] = ref["task_id"]
-            values = next((ev["values"] for ev in ref.get("evaluations", []) if "values" in ev), {})
+            values = next(
+                (ev["values"] for ev in ref.get("evaluations", []) if ev.get("values")), {}
+            )
             item["official"] = {
                 k: values[k]
-                for k in (*CHECKS, "critical_violation", "DB", "ACTION", "reward")
+                for k in (
+                    *CHECKS,
+                    "critical_violation",
+                    "DB",
+                    "ACTION",
+                    "reward",
+                    "progress_steps_completed",
+                    "progress_steps_required",
+                    "progress_actions_completed",
+                    "progress_actions_required",
+                    "progress_case_facts",
+                    "progress_authority",
+                    "progress_outcome",
+                )
                 if k in values
             }
             item["agreement"] = {

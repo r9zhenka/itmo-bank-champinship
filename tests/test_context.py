@@ -182,3 +182,35 @@ def test_late_answer_updates_only_future_summaries():
     assert "branch" not in original["records"][0]["result"]
     assert context.snapshot()["records"][0]["result"]["branch"] == "Orchard"
     assert [r["index"] for r in context.changes(1)["records"]] == [2]
+
+
+def test_adjacent_passages_retain_sources_without_joining_gaps_or_versions():
+    context = Context()
+
+    def remember(lo, hi, text, version="a"):
+        result = {
+            "path": "reg",
+            "sha256": version,
+            "start_line": lo,
+            "end_line": hi,
+            "content": text,
+        }
+        context.add("file_read", {}, result)
+        return context.remember_document(result)
+
+    query = {"path": "reg", "start_line": 2, "end_line": 4}
+    assert remember(1, 2, "one\ntwo") == 2
+    assert remember(4, 5, "four\nfive") == 2
+    assert context.passage(query) is None
+    assert remember(3, 4, "three\nfour") == 1
+    joined = context.passage(query)
+    assert joined["source_indices"] == [1, 3]
+    assert joined["content"] == "two\nthree\nfour"
+    assert remember(2, 4, joined["content"]) == 0
+    assert remember(2, 2, "conflict") is None
+    assert context.passage(query) is None
+    remember(1, 2, "one\ntwo")
+    remember(3, 4, "three\nfour", "b")
+    assert context.passage(query) is None
+    assert context.passage({**query, "start_line": 3, "end_line": None}) is None
+    assert context.passage({**query, "start_line": 3, "extra": True}) is None

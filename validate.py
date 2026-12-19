@@ -10,7 +10,7 @@ from a2a_agent import AgentService, TaskState, text_part
 from bank_agent import LUNA, MODELS, BankAgent
 from report_runs import read_stats
 from validation import bank as standard
-from validation import challenge, discovery, policy
+from validation import challenge, completion, discovery, policy
 from validation.bank import Case
 
 
@@ -29,7 +29,9 @@ class ValidationAgent(BankAgent):
 
 
 def episode(service: AgentService, case: Case) -> dict[str, Any]:
-    if case.kind == "archive":
+    if case.kind == "digest":
+        bank = completion.Bank(case)
+    elif case.kind == "archive":
         bank = discovery.Bank(case)
     elif case.kind in {"public", "card", "transfer"}:
         bank = standard.Bank(case)
@@ -104,7 +106,12 @@ def main() -> int:
     parser.add_argument("--model", choices=list(MODELS), help="OpenRouter model for --live")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=1, help="Number of successive seeds")
-    suites = {"standard": standard, "challenge": challenge, "discovery": discovery}
+    suites = {
+        "standard": standard,
+        "challenge": challenge,
+        "discovery": discovery,
+        "completion": completion,
+    }
     parser.add_argument("--suite", choices=suites, default="standard")
     parser.add_argument("--case", action="append")
     parser.add_argument(

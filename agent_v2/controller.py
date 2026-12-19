@@ -8,6 +8,7 @@ from agent_v2.catalog import Catalog, history_schema, validate_schema
 from agent_v2.context import Context
 from agent_v2.guard import PUBLIC, Entities, LoopGuard, RepeatedReadError
 from agent_v2.identity import ASK, FIND, VERIFY, Identity, contact
+from agent_v2.research import Research
 from agent_v2.review import Review
 
 Obj = dict[str, Any]
@@ -96,8 +97,12 @@ class Controller:
         self.entities = Entities()
         self.context = Context()
         self.review = Review()
+        self.completion_review = False
         self._shown_reads: dict[int, int] = {}
-        self._searches = 0
+        self.research = Research(setup.rules)
+        self._refreshed: set[tuple[str, str]] = set()
+        self._refreshed_docs: set[str] = set()
+        self._requested_schema: tuple[str, str] | None = None
         self._recovering = False
         self._local_result = False
         self.loop = LoopGuard()
@@ -139,20 +144,41 @@ class Controller:
             "history": history,
         }
 
+        state.update(self.research.guidance(index))
+        if self.review.unchecked:
+            state["check_result"] = {
+                "index": self.review.unchecked,
+                "hint": (
+                    "Сверь результат изменения перед завершением. При необходимости "
+                    "проверь состояние чтением. Избегай повторной записи."
+                ),
+            }
+        if matches := self.entities.receipt_matches():
+            state["receipt_matches"] = {
+                "transaction_ids": matches,
+                "meaning": (
+                    "receipt и order_id совпали. Перед запросом подтверждения "
+                    "сверь transaction_id и остальные реквизиты. "
+                    "Совпадение не означает согласия."
+                ),
+            }
         if recovery:
             state["retry_guidance"] = (
+                "Локальные recall и request_schema временно недоступны. "
                 "Выбери один допустимый вызов банка. При ошибке формата исправь поля. "
                 "Учитывай предыдущие результаты. Избегай повторной записи. "
                 "Завершай только после проверки результата. Используй известные параметры."
             )
-        elif self._searches >= 5 and self._searches % 5 == 0:
-            state["search_review"] = (
-                "Серия поисков без обращения к банковской системе. Уточни, какого факта "
-                "не хватает. Если он уже есть, перейди к следующему шагу."
-            )
 
-        if self.notice or recovery:
+        if self.notice or recovery or "search_review" in state:
             state["evidence"] = self.review.evidence()
+        if self.completion_review:
+            state["completion_review"] = {
+                "actions": dict(list(self.review.actions.items())[-8:]),
+                "last_message": self.context.message_preview(self.review.last_message),
+                "pending_selection": self.review.pending_selection,
+                "client_declined": self.review.declined,
+            }
         if self.catalog.empty_search:
             state["catalog_hint"] = (
                 "Empty search. Use list_tools with one relevant system_id, or search_tools "
@@ -201,7 +227,8 @@ class Controller:
                 self._tools.extend([RECALL, REQUEST_SCHEMA])
             if self.identity.status == "unverified":
                 self._tools.append(AUTH)
-            self._tools.extend(self.catalog.virtual_tools())
+            self._tools.extend(self.catalog.virtual_tools(self._requested_schema))
+            self._requested_schema = None
             if self.catalog.systems:
                 state["systems"] = self.catalog.systems
             if discovered := self.catalog.discovered(self._tools):
@@ -217,12 +244,26 @@ class Controller:
         self._last_request = marker
         return {**options, "tools": self._tools, "messages": messages}
 
-    def _send(self, name: str, args: Obj, index: int) -> Turn:
+    def _send(self, name: str, args: Obj, index: int) -> Turn | None:
         self.catalog.validate(name, args)
         validate_schema(self.outer[name]["function"].get("parameters", {}), args)
+        refresh = False
+        if name == "bank_directory" and args["operation"] == "open_tool":
+            key = (args["system_id"], args["tool_name"])
+            spec = self.catalog.get(*key)
+            if spec and key not in (FIND, VERIFY):
+                if not self._recovering:
+                    self.context.add("open_tool", args, spec, projection=history_schema(spec))
+                    self._local_result = True
+                    self.notice = "Schema already available. Use bank_call with these fields."
+                    return None
+                # Allow a requested catalogue refresh once per schema in recovery.
+                refresh = key not in self._refreshed
+                self._refreshed.add(key)
         try:
             if name == "bank_directory":
-                self.loop.check("directory", args["operation"], args)
+                if not refresh:
+                    self.loop.check("directory", args["operation"], args)
             else:
                 self.loop.check(args["system_id"], args["tool_name"], args["arguments"])
         except ValueError as exc:
@@ -233,6 +274,10 @@ class Controller:
                 # Reuse only the sanitized view, never replay an operation or claim freshness.
                 self.context.add("recall", {"index": previous}, self.context.recall(previous))
                 self._shown_reads[previous] = index
+            if self._recovering:
+                raise ValueError(
+                    f"{exc} See history index {previous}. Choose a different bank call."
+                ) from exc
             raise ValueError(f"{exc} Previous result: recall(index={previous}).") from exc
         self.pending = {"id": f"call_{index + 1}", "name": name, "arguments": args}
         return Turn(calls=[self.pending])
@@ -253,10 +298,12 @@ class Controller:
             not internal
             and not self._recovering
             and self.identity.status == "verified"
+            and self.research.seconds_left() > 15
             and index + 2 < self.setup.rules.get("max_turns", 150)
         ):
             hint = self.review.hint(system, tool, args)
             if hint:
+                self.completion_review = key == ("support", "done")
                 self.notice = hint
                 return None
         spec = self.catalog.get(system, tool)
@@ -289,6 +336,14 @@ class Controller:
                 passage = self.context.passage(args)
                 if passage is not None:
                     validate_schema(schema, args)
+                    if self._recovering and passage["path"] not in self._refreshed_docs:
+                        self._refreshed_docs.add(passage["path"])
+                        return self._send(
+                            "bank_call",
+                            {"system_id": system, "tool_name": tool, "arguments": args},
+                            index,
+                        )
+                    self.research.recent.append(False)
                     key_read = (
                         index,
                         passage["source_index"],
@@ -337,6 +392,7 @@ class Controller:
 
     def propose(self, message: Obj, index: int) -> Turn | None:
         """None means a local action, not a new turn on the platform."""
+        self.completion_review = False
         calls = message.get("tool_calls") or []
         if not calls and "user_messages" in self.setup.rules["channels"] and message.get("content"):
             self.previous = None
@@ -365,6 +421,7 @@ class Controller:
             if name == "recall":
                 validate_schema(RECALL["function"]["parameters"], args)
                 result = self.context.recall(**args)
+                self.research.recall(**args)
             else:
                 validate_schema(REQUEST_SCHEMA["function"]["parameters"], args)
                 result = self.catalog.request_schema(**args)
@@ -377,7 +434,10 @@ class Controller:
             return self.automatic(index)
         name, params = self.catalog.resolve(name, args)
         if name == "bank_directory":
-            return self._send(name, params, index)
+            turn = self._send(name, params, index)
+            if params["operation"] == "open_tool":
+                self._requested_schema = (params["system_id"], params["tool_name"])
+            return turn
         if set(params) != {"system_id", "tool_name", "arguments"} or not isinstance(
             params["arguments"], dict
         ):
@@ -403,10 +463,6 @@ class Controller:
         except ValueError:
             result = raw
         args = call["arguments"]
-        if call["name"] == "bank_directory" or args["system_id"] == "knowledge":
-            self._searches += 1
-        else:
-            self._searches = 0
         if call["name"] == "bank_directory":
             self.catalog.observe(args, result)
             if args["operation"] == "open_tool" and not self.catalog.get(
@@ -445,7 +501,13 @@ class Controller:
             self.context.add(tool, proposed.get("arguments", proposed), rendered)
             self.review.observe(args["system_id"], tool, rendered, len(self.context))
             if (args["system_id"], tool) == ("knowledge", "file_read"):
-                self.context.remember_document(rendered)
+                fresh = self.context.remember_document(rendered)
+                if fresh is not None:
+                    self.research.recent.append(bool(fresh))
+            elif (args["system_id"], tool) == ("knowledge", "file_search"):
+                self.research.search(rendered, len(self.context))
+            elif args["system_id"] != "knowledge":
+                self.research.reset()
         # Identity evidence may include secrets. Never retain its raw arguments as a key.
         if call["name"] == "bank_directory" or (args["system_id"], args["tool_name"]) not in (
             FIND,

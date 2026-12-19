@@ -448,6 +448,11 @@ def test_document_cache_is_scoped_and_versioned():
     assert controller.context.passage(request)["content"] == "three\nfour"
     assert controller.context.passage({**args, "start_line": 1}) is None
     assert real_bank()[1].context.passage(request) is None
+    controller.payload({}, "sys", 1, recovery=True)
+    refresh = controller.propose(propose("knowledge__file_read", **request), 1)
+    assert refresh.calls[0]["arguments"]["arguments"] == request
+    controller.receive(Incoming(None, {refresh.calls[0]["id"]: json.dumps(result)}, None, None))
+    assert controller.propose(propose("knowledge__file_read", **request), 2) is None
     controller.context.remember_document({"path": "doc", "sha256": "changed"})
     assert controller.context.passage(request) is None
 
@@ -557,6 +562,8 @@ def test_unlinked_case_and_read_only_finish_checks_are_independent():
     assert not review.hint("crm", "create_case", {})
     review.observe("crm", "create_case", {"error": "no object"}, 1)
     assert review.hint("support", "send_support_message", {})
+    assert not review.hint("support", "send_support_message", {})
+    assert review.hint("support", "done", {})
     assert not review.hint("support", "done", {})
 
 
@@ -648,3 +655,159 @@ def test_review_records_evidence_and_checks_escalation_separately():
     assert evidence["client_answers"] == {"object_selection": 1}
     assert evidence["constraint_observations"] == {"issue_allowed": 3}
     assert "sensitive" not in str(evidence)
+
+
+def test_client_selection_is_evidence_not_a_transaction_or_consent():
+    _, controller = real_bank()
+    registry = controller.entities
+    registry.customer = "client"
+    rows = registry.observe(
+        "get_transactions",
+        [
+            {"id": "a", "order_id": "order-a"},
+            {"id": "b", "order_id": "order-b"},
+            {"id": "x", "order_id": "order-b", "customer_id": "other"},
+        ],
+    )
+    response = {
+        "request_type": "transaction_selection",
+        "status": "answered",
+        "data": {"id": "choice", "receipt": "order-b"},
+    }
+    selection = registry.observe("ask_client", response)["data"]
+    assert selection["receipt"] == rows[1]["order_id"]
+    with pytest.raises(ValueError, match="selection"):
+        registry.resolve({"transaction_id": selection["id"]})
+    assert registry.resolve({"transaction_id": rows[1]["id"]}) == {"transaction_id": "b"}
+    state = json.loads(controller.payload({}, "sys", 0)["messages"][-1]["content"])
+    assert state["receipt_matches"]["transaction_ids"] == [rows[1]["id"]]
+    assert not registry.confirmations and controller.pending is None
+    registry.observe("get_transaction_details", {"id": "c", "order_id": "order-b"})
+    assert len(registry.receipt_matches()) == 2
+    registry.observe("ask_client", {**response, "status": "unknown"})
+    assert not registry.receipt_matches()
+
+
+def test_late_transaction_read_resolves_receipt_and_same_id():
+    registry = Entities()
+    result = registry.observe(
+        "ask_client",
+        {
+            "request_type": "transaction_selection",
+            "status": "answered",
+            "data": {"id": "a", "receipt": "order-a"},
+        },
+    )
+    alias = result["data"]["id"]
+    with pytest.raises(ValueError):
+        registry.resolve({"transaction_id": alias})
+    registry.observe("get_transaction_details", {"id": "a", "order_id": "order-a"})
+    assert registry.receipt_matches() == [alias]
+    assert registry.resolve({"transaction_id": alias}) == {"transaction_id": "a"}
+
+
+def test_cached_schema_and_recovery_refresh_do_not_grant_private_access():
+    bank, controller = real_bank()
+    args = {"operation": "open_tool", "system_id": "cards", "tool_name": "get_cards"}
+    request = propose("bank_directory", **args)
+    execute(bank, controller, controller.propose(request, 0))
+    controller.loop.check("directory", "open_tool", args)
+    assert controller.propose(request, 1) is None
+    assert controller.context.changes(1)["records"][0]["result"]["input_schema"]
+    controller.payload({}, "sys", 1, recovery=True)
+    refresh = controller.propose(request, 1)
+    assert refresh.calls[0]["name"] == "bank_directory"
+    execute(bank, controller, refresh)
+    with pytest.raises(ValueError, match="Read loop") as error:
+        controller.propose(request, 2)
+    assert "recall(" not in str(error.value)
+    with pytest.raises(ValueError, match="Private access"):
+        controller.propose(propose("cards__get_cards"), 2)
+    assert bank.turns == 2
+
+
+def test_write_reminder_is_nonblocking_and_clears_after_read():
+    _, controller = real_bank()
+    review = controller.review
+    review.observe("support", "ask_client", {"status": "declined"}, 1)
+    review.observe("support", "ask_client", {"status": "confirmed"}, 2)
+    assert not review.declined
+    review.observe("cards", "block_card", {"status": "blocked"}, 3)
+    review.observe("support", "send_support_message", {}, 4)
+    review.observe("cards", "get_cards", "Error: unavailable", 5)
+    state = json.loads(controller.payload({}, "sys", 5)["messages"][-1]["content"])
+    assert state["check_result"]["index"] == 3
+    assert review.hint("support", "done", {})
+    assert not review.hint("support", "done", {})
+    review.observe("cards", "get_cards", [], 6)
+    assert review.unchecked is None
+
+
+def test_requested_schema_has_priority_only_when_rebuilding_prefix():
+    _, controller = real_bank()
+    for system, name in [("support", "ask_client"), ("crm", "create_case")]:
+        schema = {"type": "object", "properties": {"field": {"enum": ["x" * 5500]}}}
+        controller.catalog.observe(
+            {"operation": "open_tool"},
+            {"system_id": system, "tool_name": name, "input_schema": schema},
+        )
+    original = controller.payload({}, "sys", 1)
+    names = {t["function"]["name"] for t in original["tools"]}
+    assert "support__ask_client" in names and "crm__create_case" not in names
+    request = propose(
+        "bank_directory", operation="open_tool", system_id="crm", tool_name="create_case"
+    )
+    assert controller.propose(request, 1) is None
+    incremental = controller.payload({}, "sys", 1)
+    assert incremental["tools"] == original["tools"]
+    rebuilt = controller.payload({}, "sys", 1, recovery=True)
+    assert "crm__create_case" in {t["function"]["name"] for t in rebuilt["tools"]}
+    assert controller.pending is None
+
+
+@pytest.mark.parametrize("limit", ["turns", "seconds", "recovery"])
+def test_completion_review_reserves_time_to_finish(limit):
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    index = bank.turns
+    if limit == "turns":
+        index = controller.setup.rules["max_turns"] - 2
+    elif limit == "seconds":
+        controller.research.deadline = 0
+    controller.payload({}, "sys", index, recovery=limit == "recovery")
+    request = propose("bank_call", system_id="support", tool_name="done", arguments={})
+    assert controller.propose(request, index).calls[0]["arguments"]["tool_name"] == "done"
+    assert not controller.completion_review
+
+
+def test_completion_review_survives_compaction_and_only_includes_delivered_text():
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    controller.payload({}, "sys", bank.turns)
+
+    def record(system, tool, args, result):
+        controller.context.add(tool, args, result)
+        controller.review.observe(system, tool, result, len(controller.context))
+        return len(controller.context)
+
+    read = record("digest", "get_schedule", {}, {"frequency": "monthly"})
+    write = record("digest", "set_schedule", {}, {"status": "updated"})
+    sent = record(
+        "support", "send_support_message", {"text": "Sent", "private": "other"}, {"status": "sent"}
+    )
+    record("support", "send_support_message", {"text": "Undelivered"}, {"status": "failed"})
+    for _ in range(3):
+        controller.context.add("file_read", {}, {"content": "z" * 16000})
+    request = propose("bank_call", system_id="support", tool_name="done", arguments={})
+    assert controller.propose(request, bank.turns) is None
+    payload = controller.payload({}, "sys", bank.turns)
+    assert controller.payload({}, "sys", bank.turns) == payload
+    state = json.loads(payload["messages"][-1]["content"])
+    assert state["summary"]
+    assert state["evidence"]["reads"]["digest.get_schedule"] == read
+    review = state["completion_review"]
+    assert review["actions"] == {"digest.set_schedule": write}
+    assert review["last_message"] == {"index": sent, "text": "Sent"}
+    assert controller.pending is None
+    assert controller.propose(request, bank.turns).calls[0]["arguments"]["tool_name"] == "done"
+    assert not controller.completion_review

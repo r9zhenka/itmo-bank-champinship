@@ -355,11 +355,14 @@ class Catalog:
                 remaining -= cost
         return names
 
-    def virtual_tools(self) -> list[Obj]:
+    def virtual_tools(self, preferred: tuple[str, str] | None = None) -> list[Obj]:
         out = []
-        # The customer-request schema supports many variants. Keep it visible even
-        # when numerous more recently opened tools compete for the same budget.
-        keys = sorted(reversed(self._schemas), key=lambda key: key != ("support", "ask_client"))
+        # Honor a direct schema request at the next prefix rebuild. Otherwise
+        # prioritize the multi-variant customer request over ordinary reads.
+        keys = sorted(
+            reversed(self._schemas),
+            key=lambda key: (key != preferred, key != ("support", "ask_client")),
+        )
         for key in keys:
             name = "__".join(key)
             if self._aliases.get(name) != key:

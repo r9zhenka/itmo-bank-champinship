@@ -16,6 +16,7 @@ _PRIORITY = (
     "merchant",
     "currency",
     "order_id",
+    "receipt",
     "transaction_id",
     "card_id",
     "customer_id",
@@ -137,32 +138,46 @@ class Context:
         self.max_chars = max_chars
         self._records: list[_Record] = []
         self._client_facts: set[str] = set()
-        self._documents: dict[str, tuple[str, list[tuple[int, int, int]]]] = {}
+        self._documents: dict[str, tuple[str, dict[int, tuple[str, int]]]] = {}
 
     def __len__(self) -> int:
         return len(self._records)
 
-    def remember_document(self, result: Any) -> None:
-        """Index only versioned, numbered passages from the bank knowledge base."""
+    def remember_document(self, result: Any) -> int | None:
+        """Return the number of new lines, or None when coverage is unknown."""
         if not isinstance(result, dict) or not isinstance(result.get("path"), str):
-            return
+            return None
         path = result["path"]
         version = result.get("sha256")
-        start, end = result.get("start_line"), result.get("end_line")
-        content = result.get("content")
         if not version or not isinstance(version, str):
             self._documents.pop(path, None)
-            return
+            return None
         if path not in self._documents or self._documents[path][0] != version:
-            self._documents[path] = (version, [])
+            self._documents[path] = (version, {})
+        start, end = result.get("start_line"), result.get("end_line")
+        content = result.get("content")
         if (
-            type(start) is int
-            and type(end) is int
-            and isinstance(content, str)
-            and 1 <= start <= end
-            and len(content.splitlines()) == end - start + 1
+            type(start) is not int
+            or type(end) is not int
+            or not 1 <= start <= end
+            or not isinstance(content, str)
+            or result.get("truncated")
         ):
-            self._documents[path][1].append((start, end, len(self._records)))
+            return None
+        lines = content.splitlines(keepends=True)
+        if len(lines) != end - start + 1:
+            return None
+        cache = self._documents[path][1]
+        if any(
+            n in cache and cache[n][0].rstrip("\r\n") != line.rstrip("\r\n")
+            for n, line in enumerate(lines, start)
+        ):
+            # Inconsistent content under the same version must not be stitched together.
+            cache.clear()
+            return None
+        old = len(cache)
+        cache.update((n, (line, len(self))) for n, line in enumerate(lines, start))
+        return len(cache) - old
 
     def passage(self, args: dict) -> dict | None:
         if set(args) - {"path", "start_line", "end_line"}:
@@ -173,20 +188,26 @@ class Context:
             return None
         if path not in self._documents or not 1 <= start <= end:
             return None
-        version, spans = self._documents[path]
-        for lo, hi, index in reversed(spans):
-            if lo <= start <= end <= hi:
-                result = json.loads(self._records[index - 1].raw)["result"]
-                lines = result["content"].splitlines(keepends=True)
-                return {
-                    "source_index": index,
-                    "path": path,
-                    "sha256": version,
-                    "start_line": start,
-                    "end_line": end,
-                    "content": "".join(lines[start - lo : end - lo + 1]),
-                }
-        return None
+        version, cache = self._documents[path]
+        if end - start + 1 > len(cache):
+            return None
+        lines = []
+        sources = {}
+        for n in range(start, end + 1):
+            if n not in cache:
+                return None
+            line, index = cache[n]
+            sources[index] = None
+            lines.append(line if n == end or line.endswith(("\n", "\r")) else line + "\n")
+        return {
+            "source_index": next(iter(sources)),
+            "source_indices": list(sources),
+            "path": path,
+            "sha256": version,
+            "start_line": start,
+            "end_line": end,
+            "content": "".join(lines),
+        }
 
     def add(self, tool: str, args: dict, result: Any, *, projection: dict | None = None) -> None:
         if tool == "ask_client" and isinstance(result, dict) and result.get("status") == "answered":
@@ -271,9 +292,19 @@ class Context:
         if read or search or unknown:
             repeat_key = _json([tool, args, result])
         cap = max(self.max_chars - 64, 64)
-        brief = fit(min(400, cap))
+        brief = fit(min(1400 if read and not search else 400, cap))
         long = fit(min(cap, max(500, self.max_chars * 3 // 5)))
         return _Record(raw, brief, long, priority, tool, repeat_key)
+
+    def message_preview(self, index: int | None) -> dict | None:
+        """Use only the planner's own outgoing text, never customer/identity arguments."""
+        if index is None or not 1 <= index <= len(self._records):
+            return None
+        row = json.loads(self._records[index - 1].raw)
+        if row["tool"] not in {"send_support_message", "send_case_message", "reply_to_message"}:
+            return None
+        text = row["args"].get("text")
+        return {"index": index, "text": _preview(text, 700) if isinstance(text, str) else None}
 
     def changes(self, since: int) -> dict:
         """Evidence since the last model request, without rewriting earlier messages."""
@@ -318,7 +349,7 @@ class Context:
             seen.add(item.repeat_key)
             text = item.brief
             extra = len(item.long) - len(text)
-            if item.priority >= 2 and len(item.long) <= 2200 and 0 < extra <= detail_budget:
+            if item.priority >= 2 and len(item.long) <= 3600 and 0 < extra <= detail_budget:
                 text = item.long
                 detail_budget -= extra
             if len(text) + 1 <= remaining:

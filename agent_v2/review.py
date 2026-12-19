@@ -11,6 +11,9 @@ class Review:
         self.pending_selection = False
         self.declined = False
         self.changed = False
+        self.actions: dict[str, int] = {}
+        self.last_message: int | None = None
+        self.unchecked: int | None = None
         self.reads: dict[str, int] = {}
         self.constraints: dict[str, int] = {}
         self.questions: dict[str, int] = {}
@@ -32,6 +35,20 @@ class Review:
             if isinstance(result, dict) and result.get("content"):
                 self.regulation = index
             return
+        if isinstance(result, dict) and result.get("status") in ("error", "failed"):
+            return
+        if key in {
+            "support.send_support_message",
+            "support.send_case_message",
+            "support.reply_to_message",
+        }:
+            if result is not None and not (
+                isinstance(result, dict) and result.get("status") in ("declined", "refused")
+            ):
+                self.last_message = index
+            return
+        if key == "support.done":
+            return
         if key == "support.ask_client":
             if isinstance(result, dict):
                 status = result.get("status")
@@ -41,8 +58,12 @@ class Review:
                     self.pending_selection = status == "unknown"
                 if status in ("declined", "refused"):
                     self.declined = True
+                elif status == "confirmed":
+                    self.declined = False
             return
         if tool.startswith(("get_", "list_", "search_", "find_", "read_", "check_")):
+            self.unchecked = None
+            self.reads.pop(key, None)
             self.reads[key] = index
             rows = result.get("items", [result]) if isinstance(result, dict) else result
             for row in rows if isinstance(rows, list) else []:
@@ -54,9 +75,14 @@ class Review:
                     ):
                         self.constraints[name] = index
             return
-        if isinstance(result, dict) and result.get("status") in ("error", "failed", "declined"):
+        if result is None or (
+            isinstance(result, dict) and result.get("status") in ("declined", "refused")
+        ):
             return
+        self.actions.pop(key, None)
+        self.actions[key] = index
         self.changed = True
+        self.unchecked = index
 
     def evidence(self) -> Obj:
         """Index references are historical evidence, never grants of permission."""
@@ -83,8 +109,21 @@ class Review:
                 "и проверь обязательные ссылки по схеме. При угрозе или требовании "
                 "регламента не задерживай передачу."
             )
-        elif system == "support" and tool in ("done", "send_support_message"):
+        elif system == "support" and tool == "done":
             category = "finish"
+            issue = (
+                "Сверь каждую просьбу из ticket и уточнений. Какой источник подтверждает "
+                "ответ? Получен ли результат каждой нужной операции? Что осталось без ответа? "
+                "Нужны ли уведомление или подтверждение результата? "
+                "Восполни только конкретный пробел. Избегай повторных записей "
+                "и сообщений. Для справки ничего не меняй."
+            )
+            if self.declined:
+                issue += " Уважай отказ клиента. Не запрашивай согласие повторно."  # noqa: RUF001
+            if self.pending_selection:
+                issue += " При unknown не угадывай объект и не действуй без уточнения."
+        elif system == "support" and tool == "send_support_message":
+            category = "message"
             if self.declined:
                 return ""
             if self.pending_selection:

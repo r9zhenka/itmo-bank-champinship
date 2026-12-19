@@ -50,7 +50,7 @@ def entity_type(name: str) -> str:
         "penalties": "penalty",
         "transactions": "transaction",
         "operations": "transaction",
-        "transaction_selection": "transaction",
+        "transaction_selection": "selection",
         "block_card": "card",
         "release_hold": "transaction",
         "unblock_operation": "transaction",
@@ -101,6 +101,8 @@ class Entities:
         self.cards: dict[str, Obj] = {}
         self.last4: str | None = None
         self.confirmations: dict[str, Obj] = {}
+        self.orders: dict[str, str] = {}
+        self.receipt: str | None = None
         self.pending_limits: dict[str, Obj] = {}
         self.limits: dict[str, Obj] = {}
 
@@ -140,6 +142,14 @@ class Entities:
                         result.get("status") == "confirmed" or data.get("confirmed") is True
                     ):
                         self.confirmations[result["confirmation_id"]] = data
+        if tool in {"get_transactions", "get_transaction_details", "get_operations"}:
+            rows = result.get("items", [result]) if isinstance(result, dict) else result
+            for row in rows if isinstance(rows, list) else []:
+                if not isinstance(row, dict) or row.get("customer_id") not in (None, self.customer):
+                    continue
+                tid, order = row.get("id"), row.get("order_id")
+                if isinstance(tid, str) and tid and isinstance(order, str) and order:
+                    self.orders[tid] = order
         if tool == "get_limits" and isinstance(result, dict):
             target = result.get("card_id") or result.get("account_id")
             if isinstance(target, str):
@@ -167,8 +177,28 @@ class Entities:
                     and card.get("customer_id") in (None, self.customer)
                 }
         if tool == "ask_client" and isinstance(result, dict):
-            return self._view(result, entity_type(result.get("request_type") or tool))
+            kind = entity_type(result.get("request_type") or tool)
+            if result.get("request_type") == "transaction_selection":
+                data = result.get("data")
+                self.receipt = None
+                if (
+                    result.get("status") == "answered"
+                    and isinstance(data, dict)
+                    and data.get("customer_id") in (None, self.customer)
+                ):
+                    receipt = data.get("receipt")
+                    if isinstance(receipt, str) and receipt:
+                        self.receipt = receipt
+            return self._view(result, kind)
         return self._view(result, entity_type(tool))
+
+    def receipt_matches(self) -> list[str]:
+        """Exact cross-references for inspection only. Never infer consent or select an ID."""
+        return [
+            self.ids[tid]
+            for tid, order in self.orders.items()
+            if order == self.receipt and tid in self.ids
+        ]
 
     def _view(self, data: Any, kind: str) -> Any:
         if isinstance(data, list):
@@ -184,6 +214,8 @@ class Entities:
             if isinstance(value, str) and value:
                 if value == self.customer:
                     value = "$CURRENT_CUSTOMER"
+                elif kind == "selection" and key == "receipt" and value in self.ids:
+                    value = self.ids[value]
                 elif key == "id" or key.endswith("_id"):
                     name = kind if key == "id" else key[:-3]
                     value = self.bind(name, value)
@@ -215,6 +247,11 @@ class Entities:
             and field[:-3] in PROTECTED_REFS
             and field[:-3] not in self.kinds.get(data, set())
         ):
+            if field == "transaction_id" and "selection" in self.kinds.get(data, set()):
+                raise ValueError(
+                    "Client selection ID is not a bank transaction ID. "
+                    "Compare receipt, order_id and the bank records."
+                )
             raise ValueError(f"Unobserved {field}. Read the relevant bank object first.")
         return data
 

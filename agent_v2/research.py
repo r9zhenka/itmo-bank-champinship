@@ -1,0 +1,61 @@
+"""Task-local evidence about retrieval progress, never a tool restriction."""
+
+import time
+from collections import deque
+from typing import Any
+
+
+class Research:
+    def __init__(self, rules: dict):
+        self.recent: deque[bool] = deque(maxlen=5)
+        self.hits: set[tuple[str, int, str]] = set()
+        self.pages: set[tuple[int, int]] = set()
+        self.last_search: dict[str, int] = {}
+        self.max_turns = rules.get("max_turns", 150)
+        seconds = str(rules.get("run_timeout", "")).removesuffix("s")
+        self.deadline = time.monotonic() + int(seconds) if seconds.isdecimal() else None
+
+    def search(self, result: Any, index: int) -> None:
+        if not isinstance(result, dict) or not isinstance(result.get("matches"), list):
+            return
+        seen = len(self.hits)
+        for hit in result["matches"]:
+            if not isinstance(hit, dict) or not (
+                isinstance(hit.get("path"), str)
+                and type(hit.get("line")) is int
+                and isinstance(hit.get("text"), str)
+            ):
+                return
+            self.hits.add((hit["path"], hit["line"], hit["text"]))
+        fresh = len(self.hits) - seen
+        self.last_search = {"index": index, "matches": len(result["matches"]), "new_matches": fresh}
+        self.recent.append(bool(fresh))
+
+    def recall(self, index: int, offset: int = 0) -> None:
+        self.recent.append((index, offset) not in self.pages)
+        self.pages.add((index, offset))
+
+    def reset(self) -> None:
+        """After a business operation, prior material may be relevant again."""
+        self.recent.clear()
+        self.last_search = {}
+
+    def seconds_left(self) -> float:
+        return self.deadline - time.monotonic() if self.deadline is not None else float("inf")
+
+    def guidance(self, index: int) -> dict:
+        state = {}
+        if self.recent.count(False) >= 3:
+            state["search_review"] = (
+                "Поиск и повторные чтения почти не добавляют фактов. Проверь по обращению "
+                "уже найденные основания. Запрашивай только недостающий факт или новый "
+                "диапазон строк. Если данных хватает, переходи к следующему шагу."
+            )
+            if self.last_search:
+                state["last_search"] = self.last_search
+        if self.max_turns - index <= 10 or self.seconds_left() <= 75:
+            state["time_review"] = (
+                "Осталось мало времени или ходов. Учти все просьбы клиента. "
+                "Сохрани время на ответ и завершение. Учитывай доступ и согласие."
+            )
+        return state
