@@ -23,6 +23,7 @@ from export_cases import export_case
 
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
 LUNA = "openai/gpt-6-luna"
+LUNA_MAX_TOKENS = 8192
 MODELS = {"deepseek": MODEL, "luna": LUNA}
 URL = "https://openrouter.ai/api/v1/chat/completions"
 PROMPT = """Решай обращение клиента виртуального банка. Следуй инструкциям и регламентам банка.
@@ -110,6 +111,15 @@ def select_model(name: str | None = None) -> str:
     return MODELS[name]
 
 
+def luna_effort() -> str | None:
+    effort = os.getenv("BANK_LUNA_EFFORT", "").strip().lower()
+    if not effort:
+        return None
+    if effort not in {"none", "low", "medium", "high", "xhigh", "max"}:
+        raise ValueError("Invalid BANK_LUNA_EFFORT. Use none, low, medium, high, xhigh or max.")
+    return effort
+
+
 def verify_route(model: str, response: Obj) -> None:
     if model == LUNA and (
         response.get("provider") != "OpenAI"
@@ -128,8 +138,13 @@ class Dialogue:
         if not self.can_reply and not self.tools:
             raise ValueError("No allowed channels")
         model = select_model(model)
-        self.options: Obj = {"model": model, "max_tokens": 4096}
+        self.options: Obj = {
+            "model": model,
+            "max_tokens": LUNA_MAX_TOKENS if model == LUNA else 4096,
+        }
         if model == LUNA:
+            if effort := luna_effort():
+                self.options["reasoning"] = {"effort": effort}
             self.options.update(
                 provider={"order": ["openai"], "only": ["openai"], "allow_fallbacks": False},
                 usage={"include": True},

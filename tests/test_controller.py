@@ -292,6 +292,7 @@ def test_luna_only_proceeds_with_confirmed_byok(monkeypatch, tmp_path, byok):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPENROUTER_API_KEY", "fake")
     monkeypatch.setenv("BANK_MODEL", "luna")
+    monkeypatch.delenv("BANK_LUNA_EFFORT", raising=False)
     requests = []
 
     def fake_complete(key, body):
@@ -341,6 +342,27 @@ def test_luna_only_proceeds_with_confirmed_byok(monkeypatch, tmp_path, byok):
         assert not episode(service, scenarios()[1])["action"]
         assert ended.wait(3)
         assert len(requests) == 1
+
+
+def test_luna_effort_and_output_limit(monkeypatch):
+    from bank_agent import Dialogue
+
+    _, controller = real_bank()
+    monkeypatch.delenv("BANK_LUNA_EFFORT", raising=False)
+    default = Dialogue(controller.setup, model="luna").options
+    assert "reasoning" not in default
+    monkeypatch.setenv("BANK_LUNA_EFFORT", "high")
+    high = Dialogue(controller.setup, model="luna")
+    payload = high.controller.payload(high.options, "sys", 0)
+    assert high.options == {**default, "reasoning": {"effort": "high"}}
+    assert payload["reasoning"] == {"effort": "high"}
+    assert payload["max_tokens"] == default["max_tokens"] == 8192
+    monkeypatch.setenv("BANK_LUNA_EFFORT", "typo")
+    with pytest.raises(ValueError, match="BANK_LUNA_EFFORT"):
+        Dialogue(controller.setup, model="luna")
+    deepseek = Dialogue(controller.setup, model="deepseek").options
+    assert deepseek["reasoning"] == {"enabled": True}
+    assert deepseek["max_tokens"] == 4096
 
 
 def test_luna_route_checks_provider_and_returned_model():
