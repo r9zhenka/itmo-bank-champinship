@@ -940,3 +940,41 @@ def test_knowledge_revision_is_scoped_to_the_search_and_episode():
     with pytest.raises(ValueError, match="Unobserved document_id"):
         controller.entities.resolve({"document_id": "policy"})
     assert controller.propose(read, 1).calls[0]["arguments"]["arguments"] == pair
+
+
+@pytest.mark.parametrize("hints", [False, True])
+def test_optional_procedure_hints_never_delay_a_bank_call(monkeypatch, hints):
+    if hints:
+        monkeypatch.setenv("BANK_PROCEDURE_HINTS", "1")
+    else:
+        monkeypatch.delenv("BANK_PROCEDURE_HINTS", raising=False)
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    for system, name in [("knowledge", "file_read"), ("storage", "extend_contract")]:
+        controller.catalog.observe(
+            {"operation": "open_tool"},
+            {"system_id": system, "tool_name": name, "input_schema": {"type": "object"}},
+        )
+    args = {"path": "guide", "start_line": 1, "end_line": 1}
+    message = propose("knowledge__file_read", **args)
+    turn = controller.propose(message, bank.turns)
+    text = "Для другого продукта проверьте storage.get_branch."
+    page = {**args, "content": text, "sha256": "abc", "total_lines": 3}
+    controller.receive(Incoming(None, {turn.calls[0]["id"]: json.dumps(page)}, None, None))
+    view = controller.payload({}, "sys", bank.turns + 1)
+    state = json.loads(view["messages"][-1]["content"])
+    assert state["history"]["records"][-1]["result"]["content"] == text
+    assert state["document_continuation"]["start_line"] == 2
+    if hints:
+        assert state["procedure_checks"]["unseen_reads"] == ["storage.get_branch"]
+    else:
+        assert "procedure_checks" not in state
+        assert not controller.procedure.excerpts
+    decision = propose("storage__extend_contract", months=1)
+    turn = controller.propose(decision, bank.turns + 1)
+    assert turn.calls[0]["arguments"] == {
+        "system_id": "storage",
+        "tool_name": "extend_contract",
+        "arguments": {"months": 1},
+    }
+    assert not controller.notice

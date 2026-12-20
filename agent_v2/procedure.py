@@ -15,7 +15,8 @@ _READ = re.compile(r"\b[a-z][a-z0-9_]*\.(?:get|list|check|read)_[a-z0-9_]+\b")
 
 
 class Procedure:
-    def __init__(self):
+    def __init__(self, *, hints: bool = False):
+        self.hints = hints
         self.excerpts: dict[tuple[str, str], Obj] = {}
         self.versions: dict[str, str] = {}
         self.latest = 0
@@ -27,12 +28,15 @@ class Procedure:
 
     def document(self, result: Obj, index: int) -> None:
         """Only extract contiguous text actually returned by knowledge.file_read."""
+        # Pagination must work independently of optional excerpt extraction.
+        self.latest = index
+        if not self.hints:
+            return
         path = result["path"]
         version = result["sha256"]
         if self.versions.get(path) != version:
             self.invalidate(path)
             self.versions[path] = version
-        self.latest = index
         for block in re.split(r"\n\s*\n|\n(?=#)", result["content"]):
             text = " ".join(block.split())
             match = _CHECK.search(text) or _READ.search(text)
@@ -61,20 +65,6 @@ class Procedure:
         ):
             self.missing.pop(key, None)
 
-    def before_decision(self, system: str, tool: str, args: Obj, reads: dict[str, int]) -> bool:
-        if not self.excerpts or system in {"knowledge", "identity"}:
-            return False
-        request = args.get("request")
-        consent = (
-            tool == "ask_client"
-            and isinstance(request, dict)
-            and str(request.get("type", "")).endswith("_confirmation")
-        )
-        change = tool.startswith(
-            ("set_", "change_", "create_", "extend_", "issue_", "send_support_")
-        )
-        return (consent or change) and bool(self.review(reads)["unseen_reads"])
-
     def review(self, reads: dict[str, int]) -> Obj:
         if not self.excerpts:
             return {}
@@ -85,7 +75,7 @@ class Procedure:
             "reads": dict(list(reads.items())[-10:]),
             "unseen_reads": sorted(named - reads.keys())[:6],
             "hint": (
-                "Сопоставь условия процедуры и уже полученные факты по нужному объекту. "
-                "Выполни только применимые проверки. Упоминание операции не даёт полномочий."
+                "Это автоматическая выборка из текста. Упомянутые операции могут "
+                "относиться к другим случаям. Проверь применимость по регламенту."
             ),
         }

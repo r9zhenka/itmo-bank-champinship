@@ -1,6 +1,7 @@
 """Translate a planner's proposals into at most one validated A2A call per turn."""
 
 import json
+import os
 from typing import Any
 
 from a2a_agent import Incoming, RunSetup, Turn
@@ -90,11 +91,10 @@ class Controller:
         self.review = Review()
         self.payments = PaymentEvidence()
         self._unanswered: list[Obj] = []
-        self.procedure = Procedure()
+        self.procedure = Procedure(hints=os.getenv("BANK_PROCEDURE_HINTS") == "1")
         self._continuation: Obj | None = None
         self._extend_page: Obj | None = None
         self._extended: set[str] = set()
-        self._procedure_reminded = False
         self.completion_review = False
         self._shown_reads: dict[int, int] = {}
         self.research = Research(setup.rules)
@@ -373,15 +373,6 @@ class Controller:
             hint = self.review.hint(system, tool, args)
             if tool == "create_case" and not hint:
                 hint = self.payments.before_case(args)
-            if not self._procedure_reminded and self.procedure.before_decision(
-                system, tool, args, self.review.reads
-            ):
-                self._procedure_reminded = True
-                hint = hint or (
-                    "Вызов пока не отправлен. Проверь применимость пропущенных чтений "
-                    "из procedure_checks к текущей просьбе. Если проверка не нужна, "
-                    "повтори вызов. Запрашивай только нужные данные."
-                )
             if hint:
                 self.completion_review = key == ("support", "done")
                 self.notice = hint
