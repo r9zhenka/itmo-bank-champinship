@@ -8,6 +8,7 @@ from agent_v2.catalog import Catalog, history_schema, validate_schema
 from agent_v2.context import Context
 from agent_v2.guard import PUBLIC, Entities, LoopGuard, RepeatedReadError
 from agent_v2.identity import ASK, FIND, VERIFY, Identity, contact
+from agent_v2.payments import ACCOUNT_QUESTION, PaymentEvidence
 from agent_v2.procedure import Procedure
 from agent_v2.research import Research
 from agent_v2.review import Review
@@ -87,6 +88,8 @@ class Controller:
         self.entities = Entities()
         self.context = Context()
         self.review = Review()
+        self.payments = PaymentEvidence()
+        self._unanswered: list[Obj] = []
         self.procedure = Procedure()
         self._continuation: Obj | None = None
         self._extend_page: Obj | None = None
@@ -200,6 +203,20 @@ class Controller:
 
         def content() -> str:
             review = self.notice or state.get("summary")
+            selection_unknown = bool(self._unanswered) and (
+                review or self.review.last.get("support.ask_client", 0) > self._cursor
+            )
+            if self.payments.latest and (
+                review or self.payments.latest > self._cursor or selection_unknown
+            ):
+                available = self.catalog.has_request_type(ACCOUNT_QUESTION)
+                if evidence := self.payments.guidance(available):
+                    state["payment_evidence"] = evidence
+            if selection_unknown:
+                state["selection_hint"] = (
+                    "Такой вопрос уже вернул unknown. Используй другой подходящий тип "
+                    "ask_client или новые реквизиты. Сообщение клиенту не запрашивает данные."
+                )
             if self._rejected and (review or focused or self._rejected["index"] > self._cursor):
                 state["invalid_arguments"] = self._rejected
             missing = self.procedure.missing
@@ -286,6 +303,14 @@ class Controller:
     def _send(self, name: str, args: Obj, index: int) -> Turn | None:
         self.catalog.validate(name, args)
         validate_schema(self.outer[name]["function"].get("parameters", {}), args)
+        if (
+            name == "bank_call"
+            and (args["system_id"], args["tool_name"]) == ASK
+            and args["arguments"].get("request") in self._unanswered
+        ):
+            raise ValueError(
+                "Selection already returned unknown. Change request type or supply new facts."
+            )
         refresh = False
         if name == "bank_directory" and args["operation"] == "open_tool":
             key = (args["system_id"], args["tool_name"])
@@ -346,6 +371,8 @@ class Controller:
             and index + 2 < self.setup.rules.get("max_turns", 150)
         ):
             hint = self.review.hint(system, tool, args)
+            if tool == "create_case" and not hint:
+                hint = self.payments.before_case(args)
             if not self._procedure_reminded and self.procedure.before_decision(
                 system, tool, args, self.review.reads
             ):
@@ -429,6 +456,8 @@ class Controller:
                         "Read from this episode's knowledge cache. Apply it before looking up more."
                     )
                     return None
+            if tool == "create_case":
+                self.payments.check_accounts(args)
             self.entities.guard(tool, args)
         return self._send(
             "bank_call", {"system_id": system, "tool_name": tool, "arguments": args}, index
@@ -538,6 +567,7 @@ class Controller:
     def receive(self, incoming: Incoming) -> None:
         if incoming.user_text is not None:
             self.context.add("customer_reply", {}, incoming.user_text)
+            self._unanswered.clear()
             self.loop.business_reads.clear()
             self.research.reset()
         if self.pending is None:
@@ -593,6 +623,7 @@ class Controller:
                 shown_args = args["arguments"]
             self.context.add(tool, shown_args, rendered)
             self.review.observe(args["system_id"], tool, rendered, len(self.context))
+            self.payments.observe(args["system_id"], tool, rendered, len(self.context))
             if (args["system_id"], tool) == ("knowledge", "file_read"):
                 fresh = self.context.remember_document(rendered)
                 self._continuation = None
@@ -628,12 +659,17 @@ class Controller:
             elif args["system_id"] != "knowledge":
                 system = args["system_id"]
                 self.procedure.observe_read(system, tool, rendered, len(self.context))
-                if (
-                    (system, tool) == ASK
-                    and isinstance(rendered, dict)
-                    and rendered.get("status") in {"answered", "confirmed", "declined", "refused"}
-                ):
-                    self.loop.business_reads.clear()
+                if (system, tool) == ASK and isinstance(rendered, dict):
+                    request = args["arguments"].get("request")
+                    if rendered.get("status") in {"answered", "confirmed", "declined", "refused"}:
+                        self.loop.business_reads.clear()
+                        self._unanswered.clear()
+                    elif (
+                        rendered.get("status") == "unknown"
+                        and isinstance(request, dict)
+                        and str(request.get("type")).endswith("_selection")
+                    ):
+                        self._unanswered.append(request)
                 if isinstance(rendered, str) and rendered.startswith(
                     "Error: ERR_INVALID_ARGUMENT:"
                 ):

@@ -323,6 +323,14 @@ class Catalog:
     def get(self, system_id: str, tool_name: str) -> Obj | None:
         return self._schemas.get((system_id, tool_name))
 
+    def has_request_type(self, request_type: str) -> bool:
+        try:
+            schema = self.request_schema(request_type)
+        except ValueError:
+            return False
+        tag = schema.get("properties", {}).get("type", {})
+        return tag.get("const") == request_type or request_type in tag.get("enum", [])
+
     def request_schema(self, request_type: str) -> Obj:
         record = self.get("support", "ask_client")
         _require(record is not None, "Open support.ask_client first")
