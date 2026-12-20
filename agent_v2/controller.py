@@ -25,8 +25,9 @@ GUIDE = """Для личного обращения вызови authenticate о
 через request_schema(request_type). При unknown сопоставь варианты по реквизитам, не угадывай.
 Когда важен срок, узнай банковскую дату через core_banking.get_bank_date и сравни даты.
 Сверяй условия и флаги для конкретного объекта, действия и периода. Соблюдай явные запреты.
-Если для решения не хватает правил продукта, найди регламент через knowledge.file_search,
-прочти нужный раздел через file_read и при необходимости используй document_continuation.
+Перед изменением денег или условий договора проверь основания и полномочия по регламенту.
+Для правил продукта используй knowledge.file_search и file_read, при частичной выдаче —
+document_continuation. Доступность инструмента сама по себе не даёт права на действие.
 Сверь применимые проверки с фактами банка. Отсутствие личных условий не исключает общих.
 Когда данных достаточно, выполни разрешённое действие. Не перепроверяй одни и те же
 сведения без причины. Эскалируй по регламенту или при необходимости.
@@ -370,7 +371,13 @@ class Controller:
                 self.deferred = op
             return turn
         if not internal:
-            args = self.entities.resolve(args)
+            if key == ("knowledge", "read_document"):
+                # Public policy revisions are unrelated to private customer documents.
+                self.research.check_revision(args)
+                extra = {k: v for k, v in args.items() if k not in {"document_id", "revision_id"}}
+                args = {**args, **self.entities.resolve(extra)}
+            else:
+                args = self.entities.resolve(args)
             schema = spec["input_schema"]
             if "customer_id" in schema.get("properties", {}) and self.entities.customer:
                 args.setdefault("customer_id", self.entities.customer)
@@ -616,6 +623,8 @@ class Controller:
                             }
             elif (args["system_id"], tool) == ("knowledge", "file_search"):
                 self.research.search(rendered, len(self.context))
+            elif (args["system_id"], tool) == ("knowledge", "search_documents"):
+                self.research.documents(rendered)
             elif args["system_id"] != "knowledge":
                 system = args["system_id"]
                 self.procedure.observe_read(system, tool, rendered, len(self.context))

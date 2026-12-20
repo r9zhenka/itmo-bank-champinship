@@ -917,3 +917,26 @@ def test_stalled_search_prioritizes_business_tools_until_progress():
     controller.receive(Incoming(None, None, "New information", None))
     view = controller.payload({}, "sys", bank.turns + 1)
     assert "bank_directory" in {item["function"]["name"] for item in view["tools"]}
+
+
+def test_knowledge_revision_is_scoped_to_the_search_and_episode():
+    _, controller = real_bank()
+    for name in ("read_document", "search_documents"):
+        spec = {"system_id": "knowledge", "tool_name": name}
+        controller.catalog.observe(
+            {"operation": "open_tool", **spec}, {**spec, "input_schema": {"type": "object"}}
+        )
+    pair = {"document_id": "policy", "revision_id": "rev1"}
+    read = propose("knowledge__read_document", **pair)
+    with pytest.raises(ValueError, match="document"):
+        controller.propose(read, 0)
+    turn = controller.propose(propose("knowledge__search_documents", query="policy"), 0)
+    found = {"items": [pair, {"document_id": "fees", "revision_id": "rev2"}]}
+    controller.receive(Incoming(None, {turn.calls[0]["id"]: json.dumps(found)}, None, None))
+    with pytest.raises(ValueError, match="document"):
+        controller.propose(
+            propose("knowledge__read_document", document_id="fees", revision_id="rev1"), 1
+        )
+    with pytest.raises(ValueError, match="Unobserved document_id"):
+        controller.entities.resolve({"document_id": "policy"})
+    assert controller.propose(read, 1).calls[0]["arguments"]["arguments"] == pair

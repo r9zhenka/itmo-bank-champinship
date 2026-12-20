@@ -8,12 +8,30 @@ from typing import Any
 class Research:
     def __init__(self, rules: dict):
         self.recent: deque[bool] = deque(maxlen=5)
+        self.revisions: set[tuple[str, str]] = set()
         self.hits: set[tuple[str, int, str]] = set()
         self.pages: set[tuple[int, int]] = set()
         self.last_search: dict[str, int] = {}
         self.max_turns = rules.get("max_turns", 150)
         seconds = str(rules.get("run_timeout", "")).removesuffix("s")
         self.deadline = time.monotonic() + int(seconds) if seconds.isdecimal() else None
+
+    def documents(self, result: Any) -> None:
+        if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+            return
+        count = len(self.revisions)
+        for item in result["items"]:
+            if not isinstance(item, dict):
+                continue
+            doc, rev = item.get("document_id"), item.get("revision_id")
+            if isinstance(doc, str) and doc and isinstance(rev, str) and rev:
+                self.revisions.add((doc, rev))
+        self.recent.append(len(self.revisions) > count)
+
+    def check_revision(self, args: dict) -> None:
+        doc, rev = args.get("document_id"), args.get("revision_id")
+        if not (isinstance(doc, str) and isinstance(rev, str) and (doc, rev) in self.revisions):
+            raise ValueError("Use document_id and revision_id from the same search_documents hit")
 
     def search(self, result: Any, index: int) -> None:
         if not isinstance(result, dict) or not isinstance(result.get("matches"), list):
