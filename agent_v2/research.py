@@ -4,6 +4,8 @@ import time
 from collections import deque
 from typing import Any
 
+from .documents import header
+
 
 class Research:
     def __init__(self, rules: dict):
@@ -28,15 +30,22 @@ class Research:
                 self.revisions.add((doc, rev))
         self.recent.append(len(self.revisions) > count)
 
+    def metadata(self, lines: dict[int, str]) -> None:
+        if fields := header(lines):
+            self.revisions.add((fields["document_id"], fields["revision_id"]))
+
     def check_revision(self, args: dict) -> None:
         doc, rev = args.get("document_id"), args.get("revision_id")
         if not (isinstance(doc, str) and isinstance(rev, str) and (doc, rev) in self.revisions):
-            raise ValueError("Use document_id and revision_id from the same search_documents hit")
+            raise ValueError("Use document_id and revision_id from one knowledge result")
 
     def search(self, result: Any, index: int) -> None:
         if not isinstance(result, dict) or not isinstance(result.get("matches"), list):
             return
         seen = len(self.hits)
+        # Never combine snippets across paths or separate responses.
+        pages: dict[str, dict[int, str]] = {}
+        conflicts: set[str] = set()
         for hit in result["matches"]:
             if not isinstance(hit, dict) or not (
                 isinstance(hit.get("path"), str)
@@ -44,7 +53,15 @@ class Research:
                 and isinstance(hit.get("text"), str)
             ):
                 return
-            self.hits.add((hit["path"], hit["line"], hit["text"]))
+            path, line, text = hit["path"], hit["line"], hit["text"]
+            self.hits.add((path, line, text))
+            if path and 1 <= line <= 40:
+                page = pages.setdefault(path, {})
+                if page.setdefault(line, text) != text:
+                    conflicts.add(path)
+        for path, page in pages.items():
+            if path not in conflicts:
+                self.metadata(page)
         fresh = len(self.hits) - seen
         self.last_search = {"index": index, "matches": len(result["matches"]), "new_matches": fresh}
         self.recent.append(bool(fresh))

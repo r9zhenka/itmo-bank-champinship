@@ -786,6 +786,8 @@ def test_requested_schema_has_priority_only_when_rebuilding_prefix():
     assert incremental["tools"] == original["tools"]
     rebuilt = controller.payload({}, "sys", 1, recovery=True)
     assert "crm__create_case" in {t["function"]["name"] for t in rebuilt["tools"]}
+    again = controller.payload({}, "sys", 1)
+    assert "crm__create_case" in {t["function"]["name"] for t in again["tools"]}
     assert controller.pending is None
 
 
@@ -933,9 +935,11 @@ def test_stalled_search_prioritizes_business_tools_until_progress():
     view = controller.payload({}, "sys", bank.turns)
     assert json.loads(view["messages"][-1]["content"])["decision"]
     names = {item["function"]["name"] for item in view["tools"]}
-    assert {"bank_call", "cards__get_cards"} <= names
-    assert not names.intersection({"bank_directory", "recall", "request_schema"})
-    assert controller.payload({}, "sys", bank.turns) == view
+    assert {"bank_call", "bank_directory", "cards__get_cards"} <= names
+    assert not names.intersection({"recall", "request_schema"})
+    recovery = controller.payload({}, "sys", bank.turns, recovery=True)
+    assert "bank_directory" in {t["function"]["name"] for t in recovery["tools"]}
+    assert controller.payload({}, "sys", bank.turns, recovery=True) == recovery
     controller.receive(Incoming(None, None, "New information", None))
     view = controller.payload({}, "sys", bank.turns + 1)
     assert "bank_directory" in {item["function"]["name"] for item in view["tools"]}
@@ -986,7 +990,7 @@ def test_optional_procedure_hints_never_delay_a_bank_call(monkeypatch, hints):
     view = controller.payload({}, "sys", bank.turns + 1)
     state = json.loads(view["messages"][-1]["content"])
     assert state["history"]["records"][-1]["result"]["content"] == text
-    assert state["document_continuation"]["start_line"] == 2
+    assert "document_continuation" not in state
     if hints:
         assert state["procedure_checks"]["unseen_reads"] == ["storage.get_branch"]
     else:
@@ -1000,3 +1004,136 @@ def test_optional_procedure_hints_never_delay_a_bank_call(monkeypatch, hints):
         "arguments": {"months": 1},
     }
     assert not controller.notice
+
+
+def test_local_notes_survive_compaction_without_becoming_evidence(monkeypatch):
+    monkeypatch.setenv("BANK_PLAN", "1")
+    bank, controller = real_bank()
+    initial = controller.payload({}, "system", 0)
+    assert "update_plan" in {t["function"]["name"] for t in initial["tools"]}
+    args = {"requests": ["issue"], "facts": ["consent verified"], "remaining": ["check"]}
+    assert controller.propose(propose("update_plan", **args), 0) is None
+    updated = controller.payload({}, "system", 0)
+    assert updated["messages"][:2] == initial["messages"]
+    assert json.loads(updated["messages"][-1]["content"])["working_plan"] == args
+    assert controller.payload({}, "system", 0) == updated
+    assert not len(controller.context) and controller.identity.status == "unverified"
+    assert not controller.review.questions and not controller.review.changed
+    with pytest.raises(ValueError, match="already updated"):
+        controller.propose(propose("update_plan", facts=[]), 0)
+    authenticate(bank, controller)
+    current = controller.payload({}, "system", bank.turns)
+    assert "working_plan" not in json.loads(current["messages"][-1]["content"])
+    assert controller.propose(propose("update_plan", remaining=[]), bank.turns) is None
+    compact = controller.payload({}, "system", bank.turns, recovery=True)
+    saved = json.loads(compact["messages"][-1]["content"])
+    assert saved["summary"] and saved["working_plan"] == {**args, "remaining": []}
+    assert "update_plan" not in {t["function"]["name"] for t in compact["tools"]}
+    with pytest.raises(ValueError, match="unavailable"):
+        controller.propose(propose("update_plan", requests=[]), bank.turns)
+    _, other = real_bank()
+    assert "working_plan" not in other.payload({}, "system", 0)["messages"][-1]["content"]
+
+
+def test_local_notes_are_optional_and_bounded(monkeypatch):
+    monkeypatch.delenv("BANK_PLAN", raising=False)
+    _, controller = real_bank()
+    assert "update_plan" not in {
+        t["function"]["name"] for t in controller.payload({}, "", 0)["tools"]
+    }
+    with pytest.raises(ValueError, match="unavailable"):
+        controller.propose(propose("update_plan", facts=[]), 0)
+    monkeypatch.setenv("BANK_PLAN", "1")
+    _, controller = real_bank()
+    for args in ({}, {"facts": ["x" * 241]}, {"facts": ["x" * 210] * 10}, {"other": []}):
+        with pytest.raises(ValueError):
+            controller.propose(propose("update_plan", **args), 0)
+    assert controller.propose(propose("update_plan", requests=["a"]), 0) is None
+
+
+def test_knowledge_header_requires_single_consistent_result():
+    _, controller = real_bank()
+    research = controller.research
+    lines = [
+        {"path": "a", "line": i, "text": line}
+        for i, line in enumerate(["---", 'id: "p"', "revision_id: r", "---"], 1)
+    ]
+    for hits in (
+        lines[:2],
+        lines[2:],
+        [*lines[:2], {**lines[2], "path": "b"}],
+        [*lines, {**lines[1], "text": "id: q"}],
+        [*lines[:2], {**lines[2], "line": 5}],
+        [lines[0], lines[1], {**lines[2], "text": "---"}, {**lines[2], "line": 4}],
+    ):
+        research.search({"matches": hits}, 1)
+        assert not research.revisions
+    research.search({"matches": lines}, 2)
+    assert research.revisions == {("p", "r")}
+
+
+@pytest.mark.parametrize("tool", ["file_search", "file_read"])
+def test_read_document_from_file_metadata(tool):
+    _, controller = real_bank()
+    for name in (tool, "read_document"):
+        spec = {"system_id": "knowledge", "tool_name": name}
+        controller.catalog.observe(
+            {"operation": "open_tool", **spec}, {**spec, "input_schema": {"type": "object"}}
+        )
+    lines = ["---", "id: p", "revision_id: r", "---"]
+    if tool == "file_search":
+        turn = controller.propose(propose("knowledge__file_search", pattern="p"), 0)
+        result = {
+            "matches": [{"path": "a", "line": i, "text": line} for i, line in enumerate(lines, 1)]
+        }
+    else:
+        turn = controller.propose(propose("knowledge__file_read", path="a"), 0)
+        result = dict(path="a", start_line=1, end_line=4, content="\n".join(lines), sha256="h")
+    controller.receive(Incoming(None, {turn.calls[0]["id"]: json.dumps(result)}, None, None))
+    pair = dict(document_id="p", revision_id="r")
+    read = controller.propose(propose("knowledge__read_document", **pair), 1)
+    assert read.calls[0]["arguments"]["arguments"] == pair
+
+
+def test_finish_reminder_only_when_no_message_delivered():
+    _, controller = real_bank()
+    assert "send_support_message" in controller.review.hint("support", "done", {})
+    assert not controller.review.hint("support", "done", {})
+    _, other = real_bank()
+    other.review.observe("support", "send_support_message", {"status": "sent"}, 5)
+    assert "send_support_message" not in other.review.hint("support", "done", {})
+
+
+def test_plan_tool_and_recommendation_are_independent(monkeypatch):
+    prompts = {}
+    for mode in ("0", "tool", "1"):
+        monkeypatch.setenv("BANK_PLAN", mode)
+        _, controller = real_bank()
+        request = controller.payload({}, "system", 0)
+        names = {t["function"]["name"] for t in request["tools"]}
+        assert ("update_plan" in names) == (mode != "0")
+        prompts[mode] = request["messages"][0]["content"]
+    assert prompts["0"] == prompts["tool"]
+    assert "update_plan" not in prompts["0"] and "update_plan" in prompts["1"]
+
+
+def test_long_document_summary_leaves_room_for_follow_up_without_changing_prefix():
+    _, controller = real_bank()
+    controller.payload({}, "sys", 0)
+    controller.context.add("file_read", {}, {"content": "text " * 7000})
+    controller.propose(propose("recall", index=1), 1)
+    controller.context.add("file_read", {}, {"content": "next " * 7000})
+    first = controller.payload({}, "sys", 1)
+    history = json.loads(first["messages"][-1]["content"])["history"]
+    size = len(json.dumps(history, ensure_ascii=False))
+    assert controller.compactions == 1
+    controller.propose(propose("recall", index=1, offset=5000), 1)
+    controller.context.add("get_records", {}, {"value": "a" * 5500})
+    second = controller.payload({}, "sys", 1)
+    assert second["messages"][:2] == first["messages"]
+    assert (
+        size + len(json.dumps(second["messages"][2:], ensure_ascii=False))
+        > controller.context.max_chars
+    )
+    assert second["tools"] == first["tools"]
+    assert controller.compactions == 1

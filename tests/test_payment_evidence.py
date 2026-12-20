@@ -151,3 +151,73 @@ def test_conditional_subtraction_requires_comparable_posted_amounts(change):
     evidence.observe("payments", "get_transactions", rows, 2)
     (match,) = evidence.guidance(True)["wrong_account_matches"]
     assert "remaining_if_posted_links_are_refunds" not in match
+
+
+def test_holds_are_comparisons_only_and_refresh_after_release():
+    evidence = PaymentEvidence()
+    base = dict(kind="purchase", amount="21.50", merchant="Cafe", card_id="card", currency="EUR")
+    hold = dict(**base, id="h", status="hold", hold_expires_at="2026-03-01", release_allowed=False)
+    posted = dict(**base, id="p", status="posted", date="2026-02-27")
+    rows = [
+        hold,
+        posted,
+        {**posted, "id": "other", "amount": 21.5},
+        {**posted, "id": "transfer", "kind": "transfer"},
+        {**posted, "id": "card", "card_id": "another"},
+        {**posted, "id": "merchant", "merchant": "Another"},
+        {**posted, "id": "currency", "currency": "USD"},
+        {**posted, "id": "invalid", "amount": "NaN"},
+    ]
+    evidence.observe("payments", "get_transactions", {"items": rows}, 1)
+    assert evidence.hold_evidence(None)["observed"][0]["past_expiry"] is None
+    assert evidence.hold_evidence("2026-03-01")["observed"][0]["past_expiry"] is False
+    (candidate,) = evidence.hold_evidence("2026-03-02")["observed"]
+    assert candidate["past_expiry"] and candidate["release_allowed"] is False
+    assert candidate["candidate_count"] == 2
+    assert [x["id"] for x in candidate["posted_candidates"]] == ["p", "other"]
+    evidence.observe("payments", "get_transaction_details", {**hold, "order_id": "one"}, 2)
+    evidence.observe("payments", "get_transaction_details", {**posted, "order_id": "two"}, 3)
+    assert evidence.hold_evidence(None)["observed"][0]["candidate_count"] == 1
+    evidence.observe("payments", "release_hold", {"error": "failed"}, 4)
+    assert evidence.hold_evidence(None)
+    evidence.observe("payments", "release_hold", {**hold, "status": "declined"}, 5)
+    assert not evidence.hold_evidence(None)
+
+
+def test_hold_evidence_uses_aliases_and_verified_bank_date():
+    controller = controller_with_payments()
+    controller.payload({}, "sys", 8)
+    row = dict(
+        id="private-id",
+        kind="purchase",
+        status="hold",
+        card_id="private-card",
+        hold_expires_at="2026-08-03",
+        release_allowed=False,
+        credential="secret",
+    )
+    state = respond(controller, propose("payments__get_transactions"), {"items": [row]}, 8)
+    evidence = state["hold_evidence"]
+    assert "private-" not in str(evidence) and "secret" not in str(evidence)
+    assert evidence["observed"][0]["past_expiry"] is None
+    spec = {"system_id": "core_banking", "tool_name": "get_bank_date"}
+    controller.catalog.observe(
+        {"operation": "open_tool", **spec}, {**spec, "input_schema": {"type": "object"}}
+    )
+    result = respond(controller, propose("core_banking__get_bank_date"), {"date": "2026-08-04"}, 9)
+    assert result["hold_evidence"]["observed"][0]["past_expiry"] is True
+    assert not controller.pending and not controller.entities.confirmations
+    compact = controller.payload({}, "sys", 10, recovery=True)
+    assert json.loads(compact["messages"][1]["content"])["hold_evidence"] == result["hold_evidence"]
+
+
+def test_case_field_guidance_depends_on_the_opened_schema_and_client_answer():
+    evidence = PaymentEvidence()
+    fields = dict.fromkeys(
+        ("utility_wrong_account", "utility_correct_account", "amount", "transaction_ids")
+    )
+    assert not evidence.guidance(True, fields)
+    evidence.observe("support", "ask_client", accounts(), 1)
+    assert "utility_wrong_account" not in evidence.guidance(True, {"amount": {}})["hint"]
+    result = evidence.guidance(True, fields)
+    assert "utility_wrong_account" in result["hint"] and "007" not in str(result)

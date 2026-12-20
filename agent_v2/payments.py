@@ -1,5 +1,6 @@
 """Compare observed payment executions with supplier accounts supplied by the caller."""
 
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -31,6 +32,8 @@ class PaymentEvidence:
 
     def __init__(self) -> None:
         self.rows: dict[str, Obj] = {}
+        self.purchases: dict[str, Obj] = {}
+        self.hold_update = 0
         self.wrong: str | None = None
         self.correct: str | None = None
         self.latest = 0
@@ -53,13 +56,39 @@ class PaymentEvidence:
                 ):
                     self.wrong, self.correct = wrong, correct
             return
-        if system != "payments" or tool not in {"get_transactions", "get_transaction_details"}:
+        if system != "payments" or tool not in {
+            "get_transactions",
+            "get_transaction_details",
+            "release_hold",
+        }:
             return
         items = result.get("items", [result]) if isinstance(result, dict) else result
         if not isinstance(items, list):
             return
         for row in items:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            tid = row["id"]
+            if row.get("kind") == "purchase" or tid in self.purchases:
+                if row.get("status") in ("posted", "hold"):
+                    self.purchases[tid] = {
+                        k: row.get(k)
+                        for k in (
+                            "status",
+                            "card_id",
+                            "merchant",
+                            "amount",
+                            "currency",
+                            "date",
+                            "order_id",
+                            "hold_expires_at",
+                            "release_allowed",
+                        )
+                    }
+                else:
+                    self.purchases.pop(tid, None)
+                self.hold_update = index
+            if tool == "release_hold":
                 continue
             if row.get("execution_account") or row.get("original_transaction_id"):
                 self.rows[row["id"]] = row
@@ -71,7 +100,65 @@ class PaymentEvidence:
             ):
                 self.latest = index
 
-    def guidance(self, available: bool) -> Obj:
+    def hold_evidence(self, bank_date: str | None) -> Obj:
+        """Show comparable records. Matching or expiry alone never authorizes a write."""
+        holds = []
+        for tid, row in self.purchases.items():
+            if row["status"] != "hold":
+                continue
+            expires = row["hold_expires_at"]
+            try:
+                expired = date.fromisoformat(expires) < date.fromisoformat(bank_date)
+            except (ValueError, TypeError):
+                expired = None
+            matches = []
+            for other, posted in self.purchases.items():
+                if posted["status"] != "posted":
+                    continue
+                if not all(row[k] and row[k] == posted[k] for k in ("merchant", "card_id")):
+                    continue
+                if any(
+                    row[k] and posted[k] and row[k] != posted[k] for k in ("currency", "order_id")
+                ):
+                    continue
+                try:
+                    amount = Decimal(str(row["amount"]))
+                    same = (
+                        amount.is_finite()
+                        and amount > 0
+                        and amount == Decimal(str(posted["amount"]))
+                    )
+                except InvalidOperation:
+                    continue
+                if same:
+                    matches.append(
+                        {"id": other, "date": posted["date"], "order_id": posted["order_id"]}
+                    )
+            holds.append(
+                {
+                    "id": tid,
+                    **row,
+                    "past_expiry": expired,
+                    "posted_candidates": matches[:4],
+                    "candidate_count": len(matches),
+                }
+            )
+        if not holds:
+            return {}
+        holds.sort(key=lambda h: (h["past_expiry"] is not True, not h["candidate_count"]))
+        return {
+            "bank_date": bank_date,
+            "observed": holds[:4],
+            "total_observed": len(holds),
+            "hint": (
+                "Сверь срок по банковской дате, условия ручного освобождения холда по регламенту "
+                "и роль release_allowed. Сопоставлены продавец, карта и сумма. Проверь заказ, "
+                "клиринг и однозначность связи. Истечение срока и совпадение не дают "
+                "разрешения. Различай снятие резерва и возврат покупки."
+            ),
+        }
+
+    def guidance(self, available: bool, case_fields: Obj | None = None) -> Obj:
         if not self.wrong:
             if self.asked:
                 return {"hint": "Недостаточно подтверждённых реквизитов. Избегай догадок."}
@@ -100,6 +187,18 @@ class PaymentEvidence:
             elif (amount := _balance(row, links)) is not None:
                 candidate["remaining_if_posted_links_are_refunds"] = amount
             candidates.append(candidate)
+        case_hint = ""
+        if (
+            case_fields
+            and {"utility_wrong_account", "utility_correct_account", "transaction_ids", "amount"}
+            <= case_fields.keys()
+        ):
+            case_hint = (
+                " При регистрации по ошибочному лицевому счёту сверь поля схемы create_case. "
+                "Передай utility_wrong_account и utility_correct_account из ответа клиента, "
+                "transaction_ids всех исходных ошибочных платежей и amount по регламенту. "
+                "Исключи сами возвраты из списка исходных платежей."
+            )
         return {
             "wrong_account_matches": candidates[:8],
             "match_count": len(candidates),
@@ -108,7 +207,7 @@ class PaymentEvidence:
                 "Сверь получателя, период, детали исполнения и полноту выписки. "
                 "Сверь регламент. Расчёт остатка применим, только если все связанные "
                 "операции posted подтверждены как возвраты. Исключи processing из вычетов. "
-                "Совпадение не означает согласие."
+                "Совпадение не означает согласие." + case_hint
             ),
         }
 
