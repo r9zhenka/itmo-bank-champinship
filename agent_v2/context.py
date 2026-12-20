@@ -138,6 +138,7 @@ class Context:
         self.max_chars = max_chars
         self._records: list[_Record] = []
         self._client_facts: set[str] = set()
+        self._totals: dict[str, int] = {}
         self._documents: dict[str, tuple[str, dict[int, tuple[str, int]]]] = {}
 
     def __len__(self) -> int:
@@ -151,9 +152,11 @@ class Context:
         version = result.get("sha256")
         if not version or not isinstance(version, str):
             self._documents.pop(path, None)
+            self._totals.pop(path, None)
             return None
         if path not in self._documents or self._documents[path][0] != version:
             self._documents[path] = (version, {})
+            self._totals.pop(path, None)
         start, end = result.get("start_line"), result.get("end_line")
         content = result.get("content")
         if (
@@ -174,10 +177,29 @@ class Context:
         ):
             # Inconsistent content under the same version must not be stitched together.
             cache.clear()
+            self._totals.pop(path, None)
             return None
+        total = result.get("total_lines")
+        if type(total) is int and total >= end:
+            self._totals[path] = total
         old = len(cache)
         cache.update((n, (line, len(self))) for n, line in enumerate(lines, start))
         return len(cache) - old
+
+    def next_range(self, path: str, end: int) -> dict | None:
+        """Suggest at most 32 adjacent unread lines, without crossing a known page."""
+        total = self._totals.get(path)
+        if total is None or end >= total:
+            return None
+        cache = self._documents[path][1]
+        if end not in cache or end + 1 in cache:
+            return None
+        last = min(end + 32, total)
+        for n in range(end + 2, last + 1):
+            if n in cache:
+                last = n - 1
+                break
+        return {"path": path, "start_line": end + 1, "end_line": last}
 
     def passage(self, args: dict) -> dict | None:
         if set(args) - {"path", "start_line", "end_line"}:
@@ -186,6 +208,7 @@ class Context:
         start, end = args.get("start_line", 1), args.get("end_line")
         if not isinstance(path, str) or type(start) is not int or type(end) is not int:
             return None
+        end = min(end, self._totals.get(path, end))
         if path not in self._documents or not 1 <= start <= end:
             return None
         version, cache = self._documents[path]
