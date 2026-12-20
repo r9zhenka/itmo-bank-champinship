@@ -130,8 +130,23 @@ def verify_route(model: str, response: Obj) -> None:
 
 
 class Dialogue:
-    def __init__(self, setup: RunSetup, *, baseline: bool = False, model: str | None = None):
-        self.controller = Controller(setup) if not baseline and enabled(setup) else None
+    def __init__(
+        self,
+        setup: RunSetup,
+        *,
+        baseline: bool = False,
+        model: str | None = None,
+        variant: str = "v2",
+    ):
+        self.controller = None
+        self.variant = variant
+        if not baseline and enabled(setup):
+            if variant == "v2":
+                self.controller = Controller(setup)
+            else:
+                from agent_v3.controller import Controller as ExperimentalController
+
+                self.controller = ExperimentalController(setup, variant)
         channels = setup.rules["channels"]
         self.can_reply = "user_messages" in channels
         self.tools = setup.tools if "tools" in channels else []
@@ -233,7 +248,14 @@ class BankAgent(Agent):
         demo: bool = False,
         baseline: bool = False,
         model: str | None = None,
+        variant: str | None = None,
     ) -> None:
+        self.variant = variant or os.getenv("BANK_VARIANT", "v2")
+        if self.variant != "v2":
+            from agent_v3.controller import VARIANTS
+
+            if self.variant not in VARIANTS:
+                raise ValueError("Unknown BANK_VARIANT")
         self.model = select_model(model)
         if self.model == LUNA:
             self.name = "bank-luna"
@@ -283,6 +305,9 @@ class BankAgent(Agent):
             with open(path, "a", encoding="utf-8", opener=private_log) as file:
                 file.write(line + "\n")
 
+    def request(self, body: bytes) -> Obj:
+        return complete(self.key, body)
+
     def generate(self, task: TaskState, dialogue: Dialogue) -> Turn:
         controller = dialogue.controller
         if controller:
@@ -296,7 +321,8 @@ class BankAgent(Agent):
         # Local recall and invalid plans take no bank turns. Bound inference per turn.
         # Lookups can change the available tools, but do not spend schema repair attempts.
         # A single inference retry has its own counter, even after a recall.
-        attempts = 8 if controller else 2
+        experimental = controller and dialogue.variant != "v2"
+        attempts = 5 if experimental else 8 if controller else 2
         rejections = lookups = retries = 0
         recovery = False
         prior_errors: set[str] = set()
@@ -324,7 +350,7 @@ class BankAgent(Agent):
                 self.save_input(Path("llm") / task.id / filename, body)
                 if self.route_error:
                     raise ModelError(self.route_error, retry=False)
-                response = self.simulate(payload) if self.simulate else complete(self.key, body)
+                response = self.simulate(payload) if self.simulate else self.request(body)
                 if task.ended:
                     return Turn(failure="Task closed")
                 elapsed = time.monotonic() - start
@@ -343,7 +369,14 @@ class BankAgent(Agent):
                                 "Incomplete generation",
                                 retry=choice["finish_reason"] != "content_filter",
                             )
-                        turn = controller.propose(choice["message"], task.turn_index)
+                        if experimental:
+                            turn = controller.propose(
+                                choice["message"],
+                                task.turn_index,
+                                final_attempt=attempt == attempts,
+                            )
+                        else:
+                            turn = controller.propose(choice["message"], task.turn_index)
                         if turn is not None:
                             return turn
                         # The one-shot completion check consumes inference, not a recall.
@@ -354,12 +387,14 @@ class BankAgent(Agent):
                             "completion_review" if controller.completion_review else "local",
                             attempt=attempt,
                         )
-                        recovery = recovery or lookups >= 3
+                        recovery = not experimental and (recovery or lookups >= 3)
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError) as exc:
                         controller.notice = (
                             str(exc) if isinstance(exc, ValueError) else "Invalid call"
                         )
                         self.log(task, "guard", error=controller.notice, attempt=attempt)
+                        if experimental:
+                            continue
                         rejections += 1
                         repeated = controller.notice in prior_errors
                         prior_errors.add(controller.notice)
@@ -371,7 +406,7 @@ class BankAgent(Agent):
                                 "different relevant read. Do not invent a client answer."
                             )
                         recovery = recovery or rejections >= 4
-                    if attempt == attempts - 1:
+                    if not experimental and attempt == attempts - 1:
                         recovery = True
                     continue
                 return dialogue.decide(response, task.turn_index)
@@ -390,7 +425,9 @@ class BankAgent(Agent):
             previous = task.history[-2] if len(task.history) > 1 else None
             self.log(task, "platform", message=task.history[-1], previous_reply=previous)
             if incoming.setup:
-                dialogue = Dialogue(incoming.setup, baseline=self.baseline, model=self.model)
+                dialogue = Dialogue(
+                    incoming.setup, baseline=self.baseline, model=self.model, variant=self.variant
+                )
                 with self.lock:
                     if task.ended:
                         return Turn(failure="Task closed")
@@ -400,7 +437,7 @@ class BankAgent(Agent):
                     "setup",
                     options=dialogue.options,
                     messages=dialogue.messages,
-                    controller="v2" if dialogue.controller else "baseline",
+                    controller=dialogue.variant if dialogue.controller else "baseline",
                 )
             else:
                 with self.lock:
