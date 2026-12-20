@@ -1,6 +1,7 @@
 """Directory pagination contract for the model and the simulated bank."""
 
 import json
+import re
 from itertools import pairwise
 
 import pytest
@@ -105,8 +106,124 @@ def test_prefetch_scope_and_remaining_turns():
     for variant, query, index in (
         ("v3.8", SEARCH, 1),
         ("v3.9", LIST, 1),
+        ("v3.16", LIST, 1),
         ("v3.9", SEARCH, RULES["max_turns"] - 4),
     ):
         controller = directory(variant)
         page(controller, index, query, query, RAW)
         assert controller.automatic(index + 1) is None
+
+
+def receive_listing(controller, turn, expected, items, cursor):
+    (call,) = turn.calls
+    assert call["name"] == "bank_directory" and call["arguments"] == expected
+    result = {"items": items, "next_cursor": cursor}
+    controller.receive(Incoming(None, {call["id"]: json.dumps(result)}, None, None))
+
+
+@pytest.mark.parametrize(
+    ("query", "pages"), [(LIST, 5), ({"operation": "list_systems"}, 5), (SEARCH, 3)]
+)
+def test_v317_metadata_prefetch_is_bounded(query, pages):
+    controller = directory("v3.17")
+    controller.payload({}, "system", 0)
+    turn = controller.propose(propose("bank_directory", **query), 0)
+    for i in range(pages):
+        expected = {**query, "cursor": RAW + str(i)} if i else query
+        item = {"description": f"Description of capability {i}."}
+        if query["operation"] == "list_systems":
+            item.update(system_id=f"subsystem_{i}", name=f"Subsystem {i}")
+        else:
+            item.update(system_id=query["system_id"], tool_name=f"capability_{i}")
+        receive_listing(controller, turn, expected, [item], RAW + str(i + 1))
+        turn = controller.automatic(i + 1)
+    assert turn is None
+    payload = controller.payload({}, "system", pages)
+    assert RAW not in json.dumps(payload)
+    text = payload["messages"][-1]["content"]
+    for i in range(pages):
+        name = f"subsystem_{i}" if query["operation"] == "list_systems" else f"capability_{i}"
+        assert name in text and f"Description of capability {i}." in text
+    if query == LIST:
+        (alias,) = re.findall(r'"next_cursor"\s*:\s*"(page_\d+)"', text)
+        assert re.findall(r"page_\d+", text) == [alias]
+        other = {**LIST, "system_id": "different"}
+        with pytest.raises(ValueError):
+            controller.propose(propose("bank_directory", **other, cursor=alias), pages)
+        manual = controller.propose(propose("bank_directory", **LIST, cursor=alias), pages)
+        receive_listing(controller, manual, {**LIST, "cursor": RAW + str(pages)}, [], None)
+        assert controller.automatic(pages + 1) is None
+
+
+def test_v317_listed_tools_reach_the_model_once_without_intermediate_cursors():
+    controller = directory("v3.17")
+    before = json.dumps(controller.payload({}, "system", 0)["messages"])
+    first = controller.propose(propose("bank_directory", **LIST), 0)
+    description = "Read the full record. " * 15 + "Requires explicit consent."
+    old = dict(system_id="payments", tool_name="inspect_transfer", description=description)
+    new = dict(system_id="payments", tool_name="export_transfer", description="Send a receipt.")
+    receive_listing(controller, first, LIST, [old], RAW)
+    second = controller.automatic(1)
+    receive_listing(controller, second, {**LIST, "cursor": RAW}, [old, new], None)
+    assert controller.automatic(2) is None
+    payload = controller.payload({}, "system", 2)
+    assert json.dumps(payload["messages"][:2]) == before
+    content = json.dumps(json.loads(payload["messages"][-1]["content"]), ensure_ascii=False)
+    assert "payments" in content and RAW not in content and "page_" not in content
+    for item in (old, new):
+        assert content.count(item["tool_name"]) == 1
+        assert content.count(item["description"]) == 1
+        assert controller.catalog.get("payments", item["tool_name"]) is None
+    assert controller.payload({}, "system", 3) == payload
+
+
+@pytest.mark.parametrize("loop", [True, False])
+def test_v317_list_stops_at_cycle_or_five_remaining_turns(loop):
+    controller = directory("v3.17")
+    start = 0 if loop else RULES["max_turns"] - 7
+    first = controller.propose(propose("bank_directory", **LIST), start)
+    receive_listing(controller, first, LIST, [], RAW)
+    second = controller.automatic(start + 1)
+    receive_listing(controller, second, {**LIST, "cursor": RAW}, [], RAW if loop else RAW + "2")
+    assert controller.automatic(start + 2) is None
+
+
+def test_v317_shares_twelve_extra_pages_across_queries():
+    controller = directory("v3.17")
+    controller.payload({}, "system", 0)
+    index = 0
+    for n in range(4):
+        query = {**LIST, "system_id": f"bank_{n}"}
+        turn = controller.propose(propose("bank_directory", **query), index)
+        for i in range(5 if n < 3 else 1):
+            expected = {**query, "cursor": RAW + str(i)} if i else query
+            receive_listing(controller, turn, expected, [], RAW + str(i + 1))
+            index += 1
+            turn = controller.automatic(index)
+        assert turn is None
+        controller.payload({}, "system", index)
+
+
+def test_v317_empty_search_does_not_charge_a_skipped_page():
+    controller = directory("v3.17")
+    controller.payload({}, "system", 0)
+    for i in range(13):
+        query = {**SEARCH, "query": f"not_found_{i}"}
+        page(controller, i, query, query, None)
+        assert controller.automatic(i + 1) is None
+    turn = controller.propose(propose("bank_directory", **LIST), 13)
+    receive_listing(controller, turn, LIST, [], RAW)
+    assert controller.automatic(14).calls[0]["arguments"] == {**LIST, "cursor": RAW}
+
+
+def test_v317_conflicting_descriptions_are_not_silently_merged():
+    controller = directory("v3.17")
+    controller.payload({}, "system", 0)
+    first = controller.propose(propose("bank_directory", **LIST), 0)
+    item = dict(system_id="payments", tool_name="get_receipt", description="Public summary")
+    receive_listing(controller, first, LIST, [item], RAW)
+    other = {**item, "description": "Available only after authentication"}
+    receive_listing(controller, controller.automatic(1), {**LIST, "cursor": RAW}, [other], None)
+    assert controller.automatic(2) is None
+    text = controller.payload({}, "system", 2)["messages"][-1]["content"]
+    assert RAW not in text and item["description"] in text and other["description"] in text

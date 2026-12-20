@@ -86,3 +86,13 @@ class HoldTrainAgent(TrainAgent):
 class EvidenceTrainAgent(TrainAgent):
     version = "3.16.0"
     train_variant = "v3.16"
+
+
+class DirectoryTrainAgent(TrainAgent):
+    version = "3.17.0"
+    train_variant = "v3.17"
+
+
+class ConsentTrainAgent(TrainAgent):
+    version = "3.18.0"
+    train_variant = "v3.18"

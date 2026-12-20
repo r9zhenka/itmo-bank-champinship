@@ -237,7 +237,8 @@ def history_schema(result: object) -> Obj | None:
 
 
 class Catalog:
-    def __init__(self) -> None:
+    def __init__(self, *, expand_lists: bool = False) -> None:
+        self.expand_lists = expand_lists
         self.listings: dict[tuple[str, str], str] = {}
         self.systems: dict[str, str] = {}
         self._pages: set[tuple[str, str]] = set()
@@ -256,19 +257,23 @@ class Catalog:
         return json.dumps(query, sort_keys=True), cursor
 
     def _paginate(self, args: Obj, result: Obj) -> None:
-        """Only follow directory metadata, at most two extra pages per query."""
+        """Bound metadata pagination and keep cursors tied to the original query."""
         op = args["operation"]
         if not op.startswith(("list_", "search_")):
             return
         if "cursor" not in args:
-            self._remaining = 2
+            self._remaining = 4 if self.expand_lists and op.startswith("list_") else 2
         else:
             self._pages.add(self._page_key(args, args["cursor"]))
         if op == "list_systems":
             self._listed = True
         empty = op.startswith("search_") and result.get("items") == [] and "cursor" not in args
         self.empty_search |= empty
-        if self._extra_pages >= 12:
+        if self.expand_lists:
+            # Expanded lists are charged at dispatch, never for an unused suggestion.
+            if op not in ("list_tools", "list_systems", "search_tools") or result.get("error"):
+                return
+        elif self._extra_pages >= 12:
             return
         cursor = result.get("next_cursor")
         if (
@@ -279,9 +284,9 @@ class Catalog:
         ):
             self.next_page = {**args, "cursor": cursor}
             self._remaining -= 1
-        elif empty and not self._listed and cursor is None:
+        elif not self.expand_lists and empty and not self._listed and cursor is None:
             self.next_page = {"operation": "list_systems"}
-        if self.next_page:
+        if self.next_page and not self.expand_lists:
             self._extra_pages += 1
 
     def observe(self, arguments: Obj, result: object) -> None:

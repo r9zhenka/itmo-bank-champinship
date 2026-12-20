@@ -8,7 +8,14 @@ from test_controller import authenticate, execute, propose
 
 from a2a_agent import Incoming, RunSetup, TaskState
 from agent_v2.catalog import Catalog
-from agent_v3.controller import EVIDENCE_REVIEW, FINAL_REVIEW, SELECTION_REVIEW, Controller
+from agent_v3.controller import (
+    EVIDENCE_REVIEW,
+    FINAL_REVIEW,
+    NO_CONSENT,
+    SELECTION_REVIEW,
+    SENT_NOTICE,
+    Controller,
+)
 from bank_agent import BankAgent, Dialogue
 from validation.bank import STRING, Bank, scenarios, schema
 
@@ -284,7 +291,7 @@ def test_final_review_preserves_v312_payloads_through_a_bank_write(variant_to_te
     assert traces[0] == traces[1]
 
 
-@pytest.fixture(params=["v3.14", "v3.14b", "v3.16"])
+@pytest.fixture(params=["v3.14", "v3.14b", "v3.16", "v3.18"])
 def review_episode(request):
     bank, controller = episode(variant=request.param)
     assert controller.hide_draft == (request.param != "v3.14")
@@ -338,7 +345,14 @@ def test_final_review_is_shared_and_allows_immediate_retry_or_more_work(
         assert call["arguments"]["tool_name"] == first
         assert call["arguments"]["arguments"] == {"text": "Checked", "customer_id": bank.customer}
         bank.turns += 1
-        controller.receive(Incoming(None, {call["id"]: '{"sent":true}'}, None, None))
+        controller.receive(Incoming(None, {call["id"]: '{"status":"sent"}'}, None, None))
+        delivered = controller.payload({}, "system", bank.turns)["messages"]
+        assert delivered[: len(snapshot)] == snapshot
+        state = json.loads(delivered[-1]["content"])
+        assert state["last_notice"] == (SENT_NOTICE if controller.explain_sent else "")
+        assert state["history"]["records"][-1]["result"] == {"status": "sent"}
+        assert not controller.entities.confirmations
+        assert controller.automatic(bank.turns) is None
     submit(bank, controller, done)
     assert bank.done
 
@@ -473,12 +487,12 @@ def test_unknown_request_or_owner_cannot_supply_a_number():
         ids.render_pending_requests(alias)
 
 
-def record_reply(controller, system, name, result, index):
+def record_reply(controller, system, name, result, index, *, args=None, user_text=None):
     controller.dispatch(
-        "bank_call", {"system_id": system, "tool_name": name, "arguments": {}}, index
+        "bank_call", {"system_id": system, "tool_name": name, "arguments": args or {}}, index
     )
     response = {controller.pending["id"]: json.dumps(result)}
-    controller.receive(Incoming(None, response, None, None))
+    controller.receive(Incoming(None, response, user_text, None))
     payload = controller.payload({}, "system", index + 1)
     return json.loads(payload["messages"][-1]["content"])
 
@@ -592,3 +606,63 @@ def test_purchase_release_checks_the_selected_hold_against_bank_date():
     )
     with pytest.raises(ValueError, match="on hold"):
         release(2)
+
+
+@pytest.mark.parametrize(
+    ("variant", "result", "user_text", "ask_available"),
+    [
+        ("v3.17", {"status": "sent"}, None, True),
+        ("v3.18", {"status": "queued"}, None, True),
+        ("v3.18", {"status": "sent", "error": "failed"}, None, True),
+        ("v3.18", {"status": "sent"}, "No thanks", True),
+        ("v3.18", {"status": "sent"}, None, False),
+    ],
+)
+def test_sent_notice_requires_success_and_available_channel(
+    variant, result, user_text, ask_available
+):
+    bank, ctrl = episode(variant=variant)
+    authenticate(bank, ctrl)
+    if not ask_available:
+        ctrl.catalog = Catalog()
+    state = record_reply(
+        ctrl, "support", "send_support_message", result, bank.turns, user_text=user_text
+    )
+    assert not state["last_notice"]
+
+
+def test_mixed_channels_do_not_assume_an_outgoing_message_cannot_get_a_reply():
+    bank, _ = episode()
+    setup = bank.setup
+    rules = {**setup["rules"], "channels": ["tools", "user_messages"]}
+    ctrl = Controller(
+        RunSetup(setup["instructions"], setup["tools"], rules, bank.opening), variant="v3.18"
+    )
+    authenticate(bank, ctrl)
+    state = record_reply(ctrl, "support", "send_support_message", {"status": "sent"}, bank.turns)
+    assert not state["last_notice"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "expected"),
+    [
+        ("appointment_confirmation", "declined", NO_CONSENT),
+        ("appointment_confirmation", "unknown", NO_CONSENT),
+        ("appointment_confirmation", "confirmed", ""),
+        ("appointment_time", "unknown", ""),
+    ],
+)
+def test_consent_hint_depends_on_request_and_reply(kind, status, expected):
+    bank, ctrl = episode(variant="v3.18")
+    authenticate(bank, ctrl)
+    state = record_reply(
+        ctrl,
+        "support",
+        "ask_client",
+        {"status": status, "request_type": kind},
+        bank.turns,
+        args={"request": {"type": kind}},
+    )
+    assert state["last_notice"] == expected
+    assert not ctrl.entities.confirmations
+    assert ctrl.automatic(bank.turns + 1) is None

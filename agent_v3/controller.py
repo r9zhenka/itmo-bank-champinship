@@ -31,6 +31,8 @@ VARIANTS = (
     "v3.14b",
     "v3.15b",
     "v3.16",
+    "v3.17",
+    "v3.18",
 )
 
 GUIDE = """Для личного обращения вызови authenticate один раз. Он сам проверит личность.
@@ -158,6 +160,19 @@ EVIDENCE_REVIEW = """Вызов пока не отправлен. Перечит
 сразу повтори вызов."""  # noqa: RUF001
 
 
+SENT_NOTICE = """Статус sent подтверждает только отправку сообщения. Если клиент просил
+действие и для него ещё нужен ответ или согласие, запроси его сейчас через support.ask_client
+с подходящим типом request. Вопрос в сообщении и просмотр request_schema ответа не дают.
+Выполняй действие только при выполнении условий и явном подтверждении, если оно нужно.
+При отказе или отсутствии ответа не повторяй запрос согласия и не выполняй действие.
+Для консультации ничего не подключай. Если уже ответил по всем пунктам, заверши через done."""  # noqa: RUF001
+
+
+NO_CONSENT = """Согласие на запрошенное действие не получено. Не выполняй его и не запрашивай
+то же согласие повторно. Сообщи клиенту, что изменение не выполнено. Различай явный отказ
+и отсутствие ответа. Проверь, остались ли другие независимые просьбы."""  # noqa: RUF001
+
+
 RECONCILE = """Для запрошенного снятия резерва проверь инструкцию банка и детали обеих операций.
 past_expiry=true означает, что срок уже прошёл. При false срок не прошёл, освобождать
 как истёкший нельзя. При null сначала получи дату банка и срок. Кандидаты сопоставлены
@@ -171,10 +186,56 @@ past_expiry=true означает, что срок уже прошёл. При f
 сними только запрошенный холд, проверь статус по его ID и сообщи итог."""  # noqa: RUF001
 
 
+def directory_view(records: list[Obj]) -> list[Obj]:
+    """Join adjacent listing pages for the model. Never rewrite prior messages or bank logs."""
+    if not records or records[0]["tool"] not in ("list_systems", "list_tools"):
+        return records
+    first = records[0]
+    tools = first["tool"] == "list_tools"
+    query = first["args"]
+    entries = {}
+    cursor = query.get("cursor")
+    for record in records:
+        page = record["result"]
+        args = record["args"]
+        if (
+            record["tool"] != first["tool"]
+            or args.get("cursor") != cursor
+            or args.get("system_id") != query.get("system_id")
+            or not isinstance(page, dict)
+            or page.keys() - {"items", "next_cursor"}
+            or not isinstance(page.get("items"), list)
+        ):
+            return records
+        for item in page["items"]:
+            if not isinstance(item, dict):
+                return records
+            if tools:
+                if item.get("system_id", query["system_id"]) != query["system_id"]:
+                    return records
+                if item.keys() - {"tool_name", "system_id", "description"}:
+                    return records
+                name, detail = item.get("tool_name"), item.get("description", "")
+            else:
+                name = item.get("system_id")
+                detail = {k: v for k, v in item.items() if k != "system_id"}
+            if not isinstance(name, str) or not name or entries.get(name, detail) != detail:
+                return records
+            entries[name] = detail
+        cursor = page.get("next_cursor")
+    result = {"tools" if tools else "systems": entries, "next_cursor": cursor}
+    return [{**first, "result": result}]
+
+
 class Controller:
     def __init__(self, setup: RunSetup, variant: str = "v3.0"):
         if variant not in VARIANTS:
             raise ValueError("Unknown V3 variant")
+        self.explain_sent = variant == "v3.18" and set(setup.rules.get("channels", ())) == {"tools"}
+        self.expand_lists = variant in ("v3.17", "v3.18")
+        self.pages_left = 12
+        if self.expand_lists:
+            variant = "v3.16"
         self.selection_review_pending = variant == "v3.16"
         self.evidence_review = variant == "v3.16"
         self.payments = PaymentEvidence() if variant in ("v3.15b", "v3.16") else None
@@ -207,7 +268,7 @@ class Controller:
         self.outer = {t["function"]["name"]: t["function"]["parameters"] for t in setup.tools}
         meta, self.ticket = contact(setup.opening or "")
         self.channel = meta.get("from")
-        self.catalog = Catalog()
+        self.catalog = Catalog(expand_lists=self.expand_lists)
         self.pages: dict[str, str] | None = {} if variant in ("v3.7", "v3.8") else None
         self.entities = Entities()
         self.identity = Identity(self.entities, meta)
@@ -234,7 +295,10 @@ class Controller:
                 turn=index + 1,
                 auth=self.identity.status,
                 auth_error=self.identity.reason,
-                history={"count": self.count, "records": self.records},
+                history={
+                    "count": self.count,
+                    "records": directory_view(self.records) if self.expand_lists else self.records,
+                },
                 last_notice=self.notice,
             )
             if self.payments and any(
@@ -388,9 +452,13 @@ class Controller:
             op, self.deferred = self.deferred, None
             return self.operation(*op, index)
         page, self.catalog.next_page = self.catalog.next_page, None
-        if page and index < self.prefetch_until and page["operation"] == "search_tools":
-            # Catalog bounds follow-ups to two pages and tracks previously used cursors.
-            return self.send("bank_directory", page, index)
+        if page and index < self.prefetch_until:
+            if self.expand_lists and self.pages_left:
+                turn = self.send("bank_directory", page, index)
+                self.pages_left -= 1
+                return turn
+            if not self.expand_lists and page["operation"] == "search_tools":
+                return self.send("bank_directory", page, index)
         return None
 
     def propose(self, message: Obj, index: int, *, final_attempt=False):
@@ -509,6 +577,21 @@ class Controller:
             result = self.entities.observe(key[1], result)
             if isinstance(result, str) and result.startswith("Error: ERR_INVALID_ARGUMENT:"):
                 self.guard.invalid_arguments(*key, a["arguments"])
+        if (
+            self.explain_sent
+            and isinstance(result, dict)
+            and not result.get("error")
+            and incoming.user_text is None
+            and self.catalog.get(*ASK)
+        ):
+            status = result.get("status")
+            if key == ("support", "send_support_message") and status == "sent":
+                self.notice = SENT_NOTICE
+            elif key == ASK and status in ("declined", "unknown"):
+                request = a["arguments"].get("request")
+                kind = request.get("type") if isinstance(request, dict) else None
+                if isinstance(kind, str) and kind.endswith("_confirmation"):
+                    self.notice = NO_CONSENT
         if self.payments and isinstance(result, (list, dict)):
             if key == ("core_banking", "get_bank_date") and isinstance(result, dict):
                 self.bank_date = result.get("date")
