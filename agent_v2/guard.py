@@ -288,10 +288,24 @@ class LoopGuard:
 
     def __init__(self) -> None:
         self.recent: deque[str] = deque(maxlen=10)
+        self.business_reads: Counter[str] = Counter()
         self.writes: set[str] = set()
         self.cases: set[tuple[str, str, str]] = set()
 
-    def check(self, system: str, tool: str, args: Obj) -> None:
+    @staticmethod
+    def _targets(system: str, args: Obj) -> set[tuple[str, str, str]]:
+        transactions = set(args.get("transaction_ids") or [])
+        if args.get("transaction_id"):
+            transactions.add(args["transaction_id"])
+        return {(system, args.get("category", ""), t) for t in transactions}
+
+    def invalid_arguments(self, system: str, tool: str, args: Obj) -> None:
+        # The exact rejected payload stays blocked. Only a corrected case can proceed.
+        if tool == "create_case":
+            self.cases.difference_update(self._targets(system, args))
+
+    def check(self, system: str, tool: str, args: Obj) -> bool:
+        """Return whether a business read repeats since the last change."""
         read = (
             system == "directory"
             or (system, tool) in PUBLIC
@@ -300,22 +314,27 @@ class LoopGuard:
             or args.get("operation") == "read"
         )
         scope = args
-        if tool == "create_case":
-            transactions = set(args.get("transaction_ids") or [])
-            if args.get("transaction_id"):
-                transactions.add(args["transaction_id"])
-            targets = {(system, args.get("category", ""), t) for t in transactions}
-            if self.cases.intersection(targets):
-                raise ValueError("Duplicate case. Inspect the existing case instead.")
-            self.cases.update(targets)
         if not read:
             scope = {k: v for k, v in scope.items() if k not in {"confirmation_id", "answer_id"}}
         key = json.dumps([system, tool, scope], sort_keys=True, ensure_ascii=False)
         if not read:
             if key in self.writes:
                 raise ValueError("Duplicate write. Reconcile status instead of retrying.")
+            if tool == "create_case":
+                targets = self._targets(system, args)
+                if self.cases.intersection(targets):
+                    raise ValueError("Duplicate case. Inspect the existing case instead.")
+                self.cases.update(targets)
             self.writes.add(key)
             self.recent.clear()
+            self.business_reads.clear()
+        elif system not in {"directory", "knowledge"} and tool != "ask_client":
+            # Directory pages and unrelated lookups must not evict earlier business reads.
+            if self.business_reads[key] >= 2:
+                raise RepeatedReadError("Read loop. Already checked twice since the last change.")
+            self.business_reads[key] += 1
+            return self.business_reads[key] > 1
         elif self.recent.count(key) >= 2:
             raise RepeatedReadError("Read loop. Use an earlier result, change approach or finish.")
         self.recent.append(key)
+        return False

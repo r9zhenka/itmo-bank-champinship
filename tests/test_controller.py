@@ -842,3 +842,78 @@ def test_mixed_flags_do_not_change_the_completion_instructions():
     right.review.observe("store", "get_items", [{}, {}], 1)
     assert left.review.hint("support", "done", {}) == right.review.hint("support", "done", {})
     assert left.review.evidence()["flag_sources"] == {"issue_allowed": 1}
+
+
+def test_interleaved_reads_reset_after_change_or_client_reply():
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    guard = controller.loop
+    assert not guard.check("cards", "get_cards", {})
+    for i in range(14):
+        guard.check("directory", "search_tools", {"query": str(i)})
+    assert guard.check("cards", "get_cards", {})
+    with pytest.raises(ValueError, match="Read loop"):
+        guard.check("cards", "get_cards", {})
+    controller.receive(Incoming(None, None, "More information", None))
+    assert not guard.check("cards", "get_cards", {})
+    assert guard.check("cards", "get_cards", {})
+    guard.check("cards", "block_card", {"card_id": "c1"})
+    assert not guard.check("cards", "get_cards", {})
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_only_explicit_parameter_rejection_allows_corrected_case(invalid):
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    alias = controller.entities.bind("transaction", "payment")
+    spec = {"system_id": "crm", "tool_name": "create_case"}
+    controller.catalog.observe(
+        {"operation": "open_tool", **spec}, {**spec, "input_schema": {"type": "object"}}
+    )
+    arguments = {"category": "billing", "transaction_id": alias}
+    first = propose("crm__create_case", **arguments)
+    turn = controller.propose(first, bank.turns)
+    error = "Error: ERR_INVALID_ARGUMENT: missing field" if invalid else "Error: timeout"
+    controller.receive(Incoming(None, {turn.calls[0]["id"]: error}, None, None))
+    controller.payload({}, "sys", bank.turns + 1)
+    for i in range(45):
+        controller.context.add("file_read", {}, {"content": str(i) * 1000})
+    view = controller.payload({}, "sys", bank.turns + 2, recovery=True)
+    state = json.loads(view["messages"][-1]["content"])
+    assert state["summary"]
+    assert ("invalid_arguments" in state) is invalid
+    with pytest.raises(ValueError, match="Duplicate"):
+        controller.propose(first, bank.turns + 2)
+    corrected = propose("crm__create_case", **arguments, field="new")
+    if not invalid:
+        with pytest.raises(ValueError, match="Duplicate"):
+            controller.propose(corrected, bank.turns + 2)
+        return
+    assert state["invalid_arguments"]["error"] == error
+    turn = controller.propose(corrected, bank.turns + 2)
+    controller.receive(Incoming(None, {turn.calls[0]["id"]: '{"status":"ok"}'}, None, None))
+    view = controller.payload({}, "sys", bank.turns + 3)
+    assert "invalid_arguments" not in json.loads(view["messages"][-1]["content"])
+    with pytest.raises(ValueError, match="Duplicate"):
+        controller.propose(propose("crm__create_case", **arguments, field="other"), bank.turns + 3)
+
+
+def test_stalled_search_prioritizes_business_tools_until_progress():
+    bank, controller = real_bank()
+    authenticate(bank, controller)
+    request = propose(
+        "bank_directory", operation="open_tool", system_id="cards", tool_name="get_cards"
+    )
+    execute(bank, controller, controller.propose(request, bank.turns))
+    execute(bank, controller, controller.propose(propose("cards__get_cards"), bank.turns))
+    for _ in range(3):
+        assert controller.propose(request, bank.turns) is None
+    view = controller.payload({}, "sys", bank.turns)
+    assert json.loads(view["messages"][-1]["content"])["decision"]
+    names = {item["function"]["name"] for item in view["tools"]}
+    assert {"bank_call", "cards__get_cards"} <= names
+    assert not names.intersection({"bank_directory", "recall", "request_schema"})
+    assert controller.payload({}, "sys", bank.turns) == view
+    controller.receive(Incoming(None, None, "New information", None))
+    view = controller.payload({}, "sys", bank.turns + 1)
+    assert "bank_directory" in {item["function"]["name"] for item in view["tools"]}
