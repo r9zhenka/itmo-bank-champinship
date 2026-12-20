@@ -30,6 +30,7 @@ VARIANTS = (
     "v3.14",
     "v3.14b",
     "v3.15b",
+    "v3.16",
 )
 
 GUIDE = """Для личного обращения вызови authenticate один раз. Он сам проверит личность.
@@ -139,6 +140,24 @@ FINAL_REVIEW = """Вызов пока не отправлен. Один раз �
 операции. Если всё готово или это промежуточное сообщение, повтори вызов сейчас."""  # noqa: RUF001
 
 
+SELECTION_REVIEW = """Подтверждение ещё не запрошено. Сопоставь просьбу и уже полученные
+ответы клиента со всеми подходящими операциями. Какой признак однозначно указывает
+на выбранную запись? Если совпадений несколько и выбор неясен, сначала запроси
+transaction_selection через support.ask_client. Не проверяй догадку запросом подтверждения.
+Если операция однозначна, сразу запроси operation_confirmation. В ask_client укажи
+transaction_id выбранной операции рядом с request, сумму возьми из этой же записи.
+После выполнения перепроверь результат по той же операции."""  # noqa: RUF001
+
+EVIDENCE_REVIEW = """Вызов пока не отправлен. Перечитай в истории применимый порядок действий
+и требования к ответу. Мысленно разбей каждое перечисление обязательных проверок на пункты.
+Для каждого пункта найди конкретное значение в ответе банка для нужного объекта.
+Правило говорит, что проверить, но само значение берётся из профильной системы.
+Даже при отказе или ожидании решения должны быть получены все обязательные факты.
+Запроси недостающее. Не повторяй выполненное и не добавляй необязательных записей.
+При неоднозначности уточни выбор. Если всё готово или сообщение промежуточное,
+сразу повтори вызов."""  # noqa: RUF001
+
+
 RECONCILE = """Для запрошенного снятия резерва проверь инструкцию банка и детали обеих операций.
 past_expiry=true означает, что срок уже прошёл. При false срок не прошёл, освобождать
 как истёкший нельзя. При null сначала получи дату банка и срок. Кандидаты сопоставлены
@@ -156,9 +175,11 @@ class Controller:
     def __init__(self, setup: RunSetup, variant: str = "v3.0"):
         if variant not in VARIANTS:
             raise ValueError("Unknown V3 variant")
-        self.payments = PaymentEvidence() if variant == "v3.15b" else None
+        self.selection_review_pending = variant == "v3.16"
+        self.evidence_review = variant == "v3.16"
+        self.payments = PaymentEvidence() if variant in ("v3.15b", "v3.16") else None
         self.bank_date = None
-        self.hide_draft = variant in ("v3.14b", "v3.15b")
+        self.hide_draft = variant in ("v3.14b", "v3.15b", "v3.16")
         self.final_review_pending = variant == "v3.14" or self.hide_draft
         if self.final_review_pending:
             variant = "v3.12"
@@ -285,6 +306,12 @@ class Controller:
                 "properties", {}
             ):
                 args.setdefault("customer_id", self.entities.customer)
+            if (
+                self.evidence_review
+                and key == ("support", "send_support_message")
+                and isinstance(args.get("text"), str)
+            ):
+                args["text"] = self.entities.render_pending_requests(args["text"])
             self.entities.guard(tool, args)
         call = dict(system_id=system, tool_name=tool, arguments=args)
         self.catalog.validate("bank_call", call)
@@ -294,20 +321,28 @@ class Controller:
             or tool.startswith(("get_", "list_", "search_", "read_", "find_", "check_"))
             or args.get("operation") == "read"
         )
-        if (
-            self.final_review_pending
-            and not internal
-            and allow_review
-            and self.identity.status == "verified"
-            and key in (("support", "send_support_message"), ("support", "done"))
-        ):
-            self.final_review_pending = False
-            # The draft has not reached the bank or the saved message prefix.
-            if self.hide_draft and tool == "send_support_message":
+        if not internal and allow_review and self.identity.status == "verified":
+            if (
+                self.selection_review_pending
+                and key == ASK
+                and isinstance(request, dict)
+                and request.get("type") == "operation_confirmation"
+            ):
+                self.selection_review_pending = False
                 self.previous = None
-            self.notice = FINAL_REVIEW
-            self.completion_review = True
-            return None
+                self.notice = SELECTION_REVIEW
+                self.completion_review = True
+                return None
+            if self.final_review_pending and key in (
+                ("support", "send_support_message"),
+                ("support", "done"),
+            ):
+                self.final_review_pending = False
+                if self.hide_draft and tool == "send_support_message":
+                    self.previous = None
+                self.notice = EVIDENCE_REVIEW if self.evidence_review else FINAL_REVIEW
+                self.completion_review = True
+                return None
         review_id = key if self.review_by_tool else index
         if (
             not internal

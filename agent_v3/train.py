@@ -81,3 +81,8 @@ class ReviewTrainAgent(TrainAgent):
 class HoldTrainAgent(TrainAgent):
     version = "3.15.0-b"
     train_variant = "v3.15b"
+
+
+class EvidenceTrainAgent(TrainAgent):
+    version = "3.16.0"
+    train_variant = "v3.16"

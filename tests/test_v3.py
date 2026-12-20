@@ -7,7 +7,8 @@ import pytest
 from test_controller import authenticate, execute, propose
 
 from a2a_agent import Incoming, RunSetup, TaskState
-from agent_v3.controller import Controller
+from agent_v2.catalog import Catalog
+from agent_v3.controller import EVIDENCE_REVIEW, FINAL_REVIEW, SELECTION_REVIEW, Controller
 from bank_agent import BankAgent, Dialogue
 from validation.bank import STRING, Bank, scenarios, schema
 
@@ -283,10 +284,10 @@ def test_final_review_preserves_v312_payloads_through_a_bank_write(variant_to_te
     assert traces[0] == traces[1]
 
 
-@pytest.fixture(params=["v3.14", "v3.14b"])
+@pytest.fixture(params=["v3.14", "v3.14b", "v3.16"])
 def review_episode(request):
     bank, controller = episode(variant=request.param)
-    assert controller.hide_draft == (request.param == "v3.14b")
+    assert controller.hide_draft == (request.param != "v3.14")
     bank.tools["support", "send_support_message"] = {
         "system_id": "support",
         "tool_name": "send_support_message",
@@ -377,6 +378,99 @@ def test_public_done_without_identity_needs_no_review():
     bank, controller = episode("rates", variant="v3.14")
     submit(bank, controller, operation("support", "done"))
     assert bank.done and not controller.completion_review
+
+
+@pytest.mark.parametrize(
+    ("variant", "deferred"), [("v3.15b", False), ("v3.16", False), ("v3.16", True)]
+)
+def test_confirmation_review_precedes_dispatch_and_preserves_final_review(variant, deferred):
+    bank, ctrl = episode("multiple", variant=variant)
+    authenticate(bank, ctrl)
+    question = operation("support", "ask_client", request={"type": "card_last4"})
+    submit(bank, ctrl, question)
+    assert "selected" in bank.events and not ctrl.completion_review
+    properties = bank.tools["support", "ask_client"]["input_schema"]["properties"]
+    properties["transaction_id"] = STRING
+    properties["request"]["oneOf"].append(
+        schema({"type": {"const": "operation_confirmation"}, "amount": {"type": "number"}})
+    )
+    # Identity already opened ask_client. Exercise cold and warm payment schemas.
+    ctrl.catalog = Catalog()
+    if not deferred:
+        open_support_schema(bank, ctrl, "ask_client")
+    request = {"type": "operation_confirmation", "amount": 81327}
+    alias = ctrl.entities.bind("transaction", "test-payment")
+    confirm = operation("support", "ask_client", transaction_id=alias, request=request)
+    prefix = deepcopy(ctrl.messages)
+    turn = ctrl.propose(confirm, bank.turns)
+    if deferred:
+        assert turn.calls[0]["name"] == "bank_directory"
+        execute(bank, ctrl, turn)
+        turn = ctrl.automatic(bank.turns)
+    if variant == "v3.16":
+        assert turn is None and ctrl.completion_review and not ctrl.pending
+        assert ctrl.automatic(bank.turns) is None
+        snapshot = ctrl.payload({}, "system", bank.turns)["messages"]
+        assert snapshot[: len(prefix)] == prefix
+        assert json.loads(snapshot[-1]["content"])["last_notice"] == SELECTION_REVIEW
+        assert "81327" not in json.dumps(snapshot) and alias not in json.dumps(snapshot)
+        turn = ctrl.propose(confirm, bank.turns)
+    (call,) = turn.calls
+    assert not ctrl.completion_review
+    assert call["name"] == "bank_call" and call["arguments"]["tool_name"] == "ask_client"
+    assert call["arguments"]["arguments"] == {
+        "customer_id": bank.customer,
+        "transaction_id": "test-payment",
+        "request": request,
+    }
+    bank.turns += 1
+    ctrl.receive(Incoming(None, {call["id"]: '{"status":"declined"}'}, None, None))
+    ctrl.payload({}, "system", bank.turns)
+    open_support_schema(bank, ctrl, "done")
+    done = operation("support", "done")
+    assert ctrl.propose(done, bank.turns) is None and ctrl.completion_review
+    notice = ctrl.payload({}, "system", bank.turns)["messages"][-1]
+    expected = EVIDENCE_REVIEW if variant == "v3.16" else FINAL_REVIEW
+    assert json.loads(notice["content"])["last_notice"] == expected
+    submit(bank, ctrl, done)
+    assert bank.done
+
+
+def test_pending_number_rendered_only_in_sent_message(review_episode):
+    bank, ctrl = review_episode
+    open_support_schema(bank, ctrl, "send_support_message")
+    row = {
+        "customer_id": bank.customer,
+        "id": "application-109",
+        "object_id": "local-card",
+        "status": "pending",
+        "requires_decision": True,
+    }
+    alias = ctrl.entities.observe("get_limit_request", [row])[0]["id"]
+    reply = operation("support", "send_support_message", text=f"Pending {alias}.")
+    assert ctrl.propose(reply, bank.turns) is None
+    ctrl.payload({}, "system", bank.turns)
+    (call,) = ctrl.propose(reply, bank.turns).calls
+    expected = row["id"] if ctrl.evidence_review else alias
+    assert call["arguments"]["arguments"]["text"] == f"Pending {expected}."
+    assert row["id"] not in json.dumps(ctrl.previous)
+    assert alias in json.dumps(ctrl.previous)
+
+
+def test_unknown_request_or_owner_cannot_supply_a_number():
+    _, ctrl = episode(variant="v3.16")
+    ids = ctrl.entities
+    ids.customer = "owner"
+    row = {"id": "req", "object_id": "obj", "status": "pending", "requires_decision": True}
+    alias = ids.observe("get_limit_request", [row])[0]["id"]
+    for text in (alias, "$REQUEST_42"):
+        with pytest.raises(ValueError, match="verified pending"):
+            ids.render_pending_requests(text)
+    ids.observe("get_limit_request", [{**row, "customer_id": "owner"}])
+    assert ids.render_pending_requests(alias + " $CARD_1") == "req $CARD_1"
+    ids.customer = "other"
+    with pytest.raises(ValueError, match="verified pending"):
+        ids.render_pending_requests(alias)
 
 
 def record_reply(controller, system, name, result, index):

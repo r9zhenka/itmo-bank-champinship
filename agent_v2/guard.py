@@ -255,6 +255,21 @@ class Entities:
             raise ValueError(f"Unobserved {field}. Read the relevant bank object first.")
         return data
 
+    def render_pending_requests(self, text: str) -> str:
+        """Render only references to pending applications with a verified owner."""
+
+        def number(match: re.Match) -> str:
+            request = self.aliases.get(match[0])
+            if (
+                not request
+                or not self.customer
+                or (self.pending_limits.get(request, {}).get("customer_id") != self.customer)
+            ):
+                raise ValueError("Use a verified pending request reference or omit its number.")
+            return request
+
+        return re.sub(r"\$REQUEST_\d+\b", number, text)
+
     def guard(self, tool: str, args: Obj) -> None:
         if tool == "set_limit" and any(
             limit_conflict(args, request, self.limits.get(request["object_id"]))
