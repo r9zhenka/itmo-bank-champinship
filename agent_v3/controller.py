@@ -8,6 +8,7 @@ from agent_v2.catalog import Catalog, history_schema, validate_schema
 from agent_v2.controller import AUTH, REQUEST_SCHEMA, local_tool
 from agent_v2.guard import PUBLIC, Entities, LoopGuard
 from agent_v2.identity import ASK, FIND, VERIFY, Identity, contact
+from agent_v2.payments import PaymentEvidence, past_expiry
 from agent_v2.research import Research
 
 Obj = dict[str, Any]
@@ -28,6 +29,7 @@ VARIANTS = (
     "v3.13",
     "v3.14",
     "v3.14b",
+    "v3.15b",
 )
 
 GUIDE = """Для личного обращения вызови authenticate один раз. Он сам проверит личность.
@@ -137,11 +139,26 @@ FINAL_REVIEW = """Вызов пока не отправлен. Один раз �
 операции. Если всё готово или это промежуточное сообщение, повтори вызов сейчас."""  # noqa: RUF001
 
 
+RECONCILE = """Для запрошенного снятия резерва проверь инструкцию банка и детали обеих операций.
+past_expiry=true означает, что срок уже прошёл. При false срок не прошёл, освобождать
+как истёкший нельзя. При null сначала получи дату банка и срок. Кандидаты сопоставлены
+по продавцу, карте и сумме. Сверь заказ, включая явный номер в описании, и однозначность.
+Если регламент поясняет, как сверить клиринг и отмену авторизации, используй указанный
+способ сверки. Когда способ состоит в проверке связанной проведённой покупки, отдельная
+запись об отмене нужна только по дополнительному требованию банка. Различай разрешение
+безопасности на разблокировку перевода blocked и снятие резерва покупки hold.
+Общее поле release_allowed само не определяет, к какой процедуре оно относится.
+Не обходи запреты, при недостатке оснований не снимай резерв. Если условия выполнены,
+сними только запрошенный холд, проверь статус по его ID и сообщи итог."""  # noqa: RUF001
+
+
 class Controller:
     def __init__(self, setup: RunSetup, variant: str = "v3.0"):
         if variant not in VARIANTS:
             raise ValueError("Unknown V3 variant")
-        self.hide_draft = variant == "v3.14b"
+        self.payments = PaymentEvidence() if variant == "v3.15b" else None
+        self.bank_date = None
+        self.hide_draft = variant in ("v3.14b", "v3.15b")
         self.final_review_pending = variant == "v3.14" or self.hide_draft
         if self.final_review_pending:
             variant = "v3.12"
@@ -199,6 +216,18 @@ class Controller:
                 history={"count": self.count, "records": self.records},
                 last_notice=self.notice,
             )
+            if self.payments and any(
+                r["tool"]
+                in {
+                    "core_banking.get_bank_date",
+                    "payments.get_transactions",
+                    "payments.get_transaction_details",
+                }
+                for r in self.records
+            ):
+                evidence = self.payments.hold_evidence(self.bank_date)
+                if evidence:
+                    state["hold_review"] = {**evidence, "hint": RECONCILE}
             if not self.messages:
                 self.messages.append({"role": "system", "content": system + "\n" + self.guide})
                 state.update(ticket=self.ticket, channel=self.channel)
@@ -292,6 +321,21 @@ class Controller:
             self.notice = REVIEW
             self.completion_review = True
             return None
+        if self.payments and key == ("payments", "release_hold"):
+            # Resolve the exact requested transaction, not the first displayed candidate.
+            alias = self.entities.ids.get(args.get("transaction_id"))
+            target = self.payments.purchases.get(alias) if alias else None
+            if not target or target["status"] != "hold":
+                raise ValueError(
+                    "Verify the target purchase is on hold via get_transaction_details."
+                )
+            expired = past_expiry(target.get("hold_expires_at"), self.bank_date)
+            if expired is None:
+                raise ValueError(
+                    "Check get_bank_date and the target hold_expires_at before release."
+                )
+            if not expired:
+                raise ValueError("Hold not expired. Early release is unsupported. No change made.")
         if not internal and not read and key != ASK:
             self.guard.check(system, tool, args)
         return self.dispatch("bank_call", call, index)
@@ -430,5 +474,20 @@ class Controller:
             result = self.entities.observe(key[1], result)
             if isinstance(result, str) and result.startswith("Error: ERR_INVALID_ARGUMENT:"):
                 self.guard.invalid_arguments(*key, a["arguments"])
+        if self.payments and isinstance(result, (list, dict)):
+            if key == ("core_banking", "get_bank_date") and isinstance(result, dict):
+                self.bank_date = result.get("date")
+            if key[0] == "payments":
+                self.payments.observe(*key, result, self.count + 1)
+            if (
+                key == ("payments", "release_hold")
+                and isinstance(result, dict)
+                and result.get("id")
+            ):
+                self.notice = (
+                    "После снятия резерва статус записи относится к авторизации. "
+                    "Сверь состояние той же операции до и после по ID. Сообщи клиенту "
+                    "подтверждённое изменение, не трактуй статус авторизации как статус запроса."
+                )
         # Only the original proposal contains aliases, never put resolved arguments in history.
         self.record(".".join(key), {}, result)

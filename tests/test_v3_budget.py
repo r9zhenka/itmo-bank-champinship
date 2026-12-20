@@ -65,7 +65,11 @@ def test_unconfirmed_route_stops_all_variants(tmp_path):
 
 @pytest.mark.parametrize(
     ("entrypoint", "variant"),
-    [(trials.TrainAgent, "v3.9"), (trials.ReviewTrainAgent, "v3.14b")],
+    [
+        (trials.TrainAgent, "v3.9"),
+        (trials.ReviewTrainAgent, "v3.14b"),
+        (trials.HoldTrainAgent, "v3.15b"),
+    ],
 )
 def test_train_agent_uses_luna_and_existing_ledger(tmp_path, monkeypatch, entrypoint, variant):
     from bank_agent import BankAgent, luna_effort

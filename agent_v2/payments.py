@@ -27,6 +27,16 @@ def _balance(payment: Obj, links: list[Obj]) -> str | None:
     return f"{remaining:.2f}" if remaining >= 0 else None
 
 
+def past_expiry(expires: str | None, bank_date: str | None) -> bool | None:
+    """A date without a time is not known to have passed until the next bank day."""
+    if not isinstance(expires, str) or not isinstance(bank_date, str):
+        return None
+    try:
+        return date.fromisoformat(expires) < date.fromisoformat(bank_date)
+    except ValueError:
+        return None
+
+
 class PaymentEvidence:
     """Only keep sanitized bank rows, keyed by their episode-local aliases."""
 
@@ -106,11 +116,7 @@ class PaymentEvidence:
         for tid, row in self.purchases.items():
             if row["status"] != "hold":
                 continue
-            expires = row["hold_expires_at"]
-            try:
-                expired = date.fromisoformat(expires) < date.fromisoformat(bank_date)
-            except (ValueError, TypeError):
-                expired = None
+            expired = past_expiry(row["hold_expires_at"], bank_date)
             matches = []
             for other, posted in self.purchases.items():
                 if posted["status"] != "posted":

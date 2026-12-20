@@ -377,3 +377,124 @@ def test_public_done_without_identity_needs_no_review():
     bank, controller = episode("rates", variant="v3.14")
     submit(bank, controller, operation("support", "done"))
     assert bank.done and not controller.completion_review
+
+
+def record_reply(controller, system, name, result, index):
+    controller.dispatch(
+        "bank_call", {"system_id": system, "tool_name": name, "arguments": {}}, index
+    )
+    response = {controller.pending["id"]: json.dumps(result)}
+    controller.receive(Incoming(None, response, None, None))
+    payload = controller.payload({}, "system", index + 1)
+    return json.loads(payload["messages"][-1]["content"])
+
+
+@pytest.mark.parametrize(
+    ("bank_date", "past"),
+    [(None, None), ("2025-04-09", False), ("2025-04-10", False), ("2025-04-11", True)],
+)
+def test_hold_comparison_is_evidence_only(bank_date, past):
+    bank, ctrl = episode(variant="v3.15b")
+    authenticate(bank, ctrl)
+    ctrl.payload({}, "system", bank.turns)
+    hold = dict(
+        id="reserved",
+        customer_id=bank.customer,
+        status="hold",
+        kind="purchase",
+        card_id="private-card",
+        merchant="cafe 123",
+        order_id="one",
+        amount="120.00",
+        currency="EUR",
+        hold_expires_at="2025-04-10",
+        release_allowed="False",
+    )
+    posted = {**hold, "id": "cleared", "status": "posted", "amount": 120, "hold_expires_at": None}
+    items = [posted, {**posted, "id": "other", "order_id": "two"}, hold]
+    first = record_reply(ctrl, "payments", "get_transactions", {"items": items}, 10)
+    assert first["hold_review"]["observed"][0]["past_expiry"] is None
+    state = record_reply(ctrl, "core_banking", "get_bank_date", {"date": bank_date}, 11)
+    (item,) = state["hold_review"]["observed"]
+    assert item["past_expiry"] is past
+    assert item["release_allowed"] == "False"
+    assert item["candidate_count"] == 1
+    assert item["posted_candidates"][0]["id"] == "$TRANSACTION_1"
+    assert "private-card" not in json.dumps(ctrl.messages)
+    assert ctrl.automatic(12) is None and not ctrl.pending
+    newer = record_reply(
+        ctrl, "payments", "get_transaction_details", {**hold, "release_allowed": False}, 12
+    )
+    assert newer["hold_review"]["observed"][0]["release_allowed"] is False
+    record_reply(ctrl, "payments", "release_hold", {**hold, "status": "declined"}, 13)
+    final = record_reply(ctrl, "payments", "get_transaction_details", posted, 14)
+    assert "hold_review" not in final
+
+
+def test_no_hold_context_for_other_payments():
+    messages = []
+    for variant in ("v3.14b", "v3.15b"):
+        bank, ctrl = episode(variant=variant)
+        authenticate(bank, ctrl)
+        ctrl.payload({}, "system", bank.turns)
+        record_reply(ctrl, "core_banking", "get_bank_date", {"date": "2025-04-11"}, 10)
+        rows = [
+            {"id": "pending", "status": "blocked", "kind": "transfer", "release_allowed": True},
+            {"id": "approved", "status": "posted", "kind": "purchase"},
+            {"id": "foreign", "status": "hold", "kind": "purchase", "customer_id": "somebody-else"},
+        ]
+        record_reply(ctrl, "payments", "get_transactions", {"items": rows}, 11)
+        messages.append(ctrl.messages)
+    assert messages[0] == messages[1]
+
+
+def test_purchase_release_checks_the_selected_hold_against_bank_date():
+    bank, ctrl = episode(variant="v3.15b")
+    authenticate(bank, ctrl)
+    ctrl.payload({}, "system", bank.turns)
+    bank.tools["payments", "release_hold"] = {
+        "system_id": "payments",
+        "tool_name": "release_hold",
+        "description": "Release a purchase authorization",
+        "input_schema": schema({"transaction_id": STRING}),
+    }
+    submit(
+        bank,
+        ctrl,
+        propose(
+            "bank_directory", operation="open_tool", system_id="payments", tool_name="release_hold"
+        ),
+    )
+
+    def release(index):
+        return ctrl.propose(
+            operation("payments", "release_hold", transaction_id=f"$TRANSACTION_{index}"), 20
+        )
+
+    items = [
+        dict(id="new", status="hold", kind="purchase", hold_expires_at="2027-04-11"),
+        dict(id="old", status="hold", kind="purchase", hold_expires_at="2027-04-09"),
+        dict(id="paid", status="posted", kind="purchase"),
+        dict(id="undated", status="hold", kind="purchase"),
+    ]
+    record_reply(ctrl, "payments", "get_transactions", {"items": items}, 10)
+    with pytest.raises(ValueError, match="get_bank_date"):
+        release(2)
+    record_reply(ctrl, "core_banking", "get_bank_date", {"date": "2027-04-10"}, 11)
+    with pytest.raises(ValueError, match="not expired"):
+        release(1)
+    with pytest.raises(ValueError, match="on hold"):
+        release(3)
+    with pytest.raises(ValueError, match="hold_expires_at"):
+        release(4)
+    assert ctrl.pending is None
+    (call,) = release(2).calls
+    assert call["arguments"]["arguments"] == {"transaction_id": "old"}
+    outcome = dict(items[1], status="declined", hold_expires_at=None)
+    ctrl.receive(Incoming(None, {call["id"]: json.dumps(outcome)}, None, None))
+    state = json.loads(ctrl.payload({}, "system", 21)["messages"][-1]["content"])
+    assert (
+        state["last_notice"] and state["history"]["records"][-1]["result"]["status"] == "declined"
+    )
+    with pytest.raises(ValueError, match="on hold"):
+        release(2)

@@ -1,7 +1,7 @@
 """Luna Train endpoints with a shared local spending ledger.
 
 Run from the repository root with
-python -m a2a_agent --agent agent_v3.train:ReviewTrainAgent --host 127.0.0.1 --port 8314
+python -m a2a_agent --agent agent_v3.train:HoldTrainAgent --host 127.0.0.1 --port 8315
 """
 
 import math
@@ -76,3 +76,8 @@ class TrainAgent(BankAgent):
 class ReviewTrainAgent(TrainAgent):
     version = "3.14.0-b"
     train_variant = "v3.14b"
+
+
+class HoldTrainAgent(TrainAgent):
+    version = "3.15.0-b"
+    train_variant = "v3.15b"
