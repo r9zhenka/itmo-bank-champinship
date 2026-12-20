@@ -63,15 +63,19 @@ def test_unconfirmed_route_stops_all_variants(tmp_path):
         trials.reserve(path, 64)
 
 
-def test_train_agent_uses_luna_and_existing_ledger(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("entrypoint", "variant"),
+    [(trials.TrainAgent, "v3.9"), (trials.ReviewTrainAgent, "v3.14b")],
+)
+def test_train_agent_uses_luna_and_existing_ledger(tmp_path, monkeypatch, entrypoint, variant):
     from bank_agent import BankAgent, luna_effort
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPENROUTER_API_KEY", "fake")
     monkeypatch.setenv("BANK_LUNA_EFFORT", "low")
     monkeypatch.setattr(BankAgent, "request", lambda *_: response(0.0001))
-    agent = trials.TrainAgent()
-    assert (agent.variant, agent.model, luna_effort()) == ("v3.9", LUNA, "high")
+    agent = entrypoint()
+    assert (agent.variant, agent.model, luna_effort()) == (variant, LUNA, "high")
     trials.reserve(trials.LEDGER, 20)
     agent.request(b"{}")
     db = sqlite3.connect(trials.LEDGER)

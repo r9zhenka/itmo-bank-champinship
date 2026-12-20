@@ -11,7 +11,24 @@ from agent_v2.identity import ASK, FIND, VERIFY, Identity, contact
 from agent_v2.research import Research
 
 Obj = dict[str, Any]
-VARIANTS = ("v3.0", "v3.1", "v3.2", "v3.3", "v3.4", "v3.5", "v3.6", "v3.7", "v3.8", "v3.9")
+VARIANTS = (
+    "v3.0",
+    "v3.1",
+    "v3.2",
+    "v3.3",
+    "v3.4",
+    "v3.5",
+    "v3.6",
+    "v3.7",
+    "v3.8",
+    "v3.9",
+    "v3.10",
+    "v3.11",
+    "v3.12",
+    "v3.13",
+    "v3.14",
+    "v3.14b",
+)
 
 GUIDE = """Для личного обращения вызови authenticate один раз. Он сам проверит личность.
 При failed не раскрывай данные и не меняй состояние. Для публичной справки вход не нужен.
@@ -60,6 +77,25 @@ FULFILMENT = """
 До отказа или передачи обращения проверь, есть ли у поддержки полномочия и операция
 для решения вопроса сейчас. Отчитайся по фактическим результатам."""  # noqa: RUF001
 
+SCOPE = """
+Сверь область действия правила с типом объекта, его состоянием и каналом операции.
+До отказа из-за поля записи проверь по регламенту и схеме, какое действие оно регулирует.
+Одна и та же форма записи может использоваться в разных процессах. Пустое поле само
+по себе не устанавливает ни разрешение, ни запрет. Сравни описания и входные схемы
+похожих операций. Применяй все ограничения выбранного процесса. Нужны достаточные
+основания для каждого действия, в том числе для открытия дела. Не создавай побочных
+обращений вместо решения. Если полномочия неясны, уточни или передай вопрос
+по правилам, не экспериментируй с записями и не обходи ограничения."""  # noqa: RUF001
+
+DISTINCTIONS = """
+Учитывай различия процессов. Выдача готового клиентского документа в текущем чате
+и доставка документа зарегистрированного дела по контакту имеют разные условия.
+Проверь связь с делом и содержание всего документа до выдачи. Защищённые и внутренние
+материалы не передавай. У платежей различай резерв по авторизации, проведённую покупку
+и остановленный службой безопасности перевод. У каждого свои основания и способ обработки.
+При сверке проверяй дату, срок, связь операций и подтверждение требуемых событий.
+Явный запрет для нужной операции обязателен."""  # noqa: RUF001
+
 PLAN = """
 Веди единый список через update_plan. После идентификации запиши все просьбы,
 после чтения регламента внеси обязательные проверки отдельными пунктами, после действий
@@ -94,12 +130,26 @@ REVIEW = (
 )
 
 
+FINAL_REVIEW = """Вызов пока не отправлен. Один раз сверь каждую просьбу клиента с фактами
+из ответов банка. Есть ли обязательная проверка, которую ты пропустил? Достигнут ли результат
+для всех связанных объектов в пределах просьбы? При неоднозначности сначала уточни выбор.
+Восполни только реальные пробелы с учётом полномочий и согласий. Не повторяй успешные
+операции. Если всё готово или это промежуточное сообщение, повтори вызов сейчас."""  # noqa: RUF001
+
+
 class Controller:
     def __init__(self, setup: RunSetup, variant: str = "v3.0"):
         if variant not in VARIANTS:
             raise ValueError("Unknown V3 variant")
+        self.hide_draft = variant == "v3.14b"
+        self.final_review_pending = variant == "v3.14" or self.hide_draft
+        if self.final_review_pending:
+            variant = "v3.12"
         self.prefetch_until = 0
-        if variant == "v3.9":
+        self.carry_reasoning = variant not in ("v3.12", "v3.13")
+        scope = variant in ("v3.10", "v3.11", "v3.12")
+        examples = variant in ("v3.11", "v3.12")
+        if variant in ("v3.9", "v3.13") or scope:
             self.prefetch_until = setup.rules.get("max_turns", 150) - 5
             variant = "v3.8"
         self.plan = variant in ("v3.2", "v3.3", "v3.4")
@@ -111,6 +161,10 @@ class Controller:
             self.guide += DISCOVERY + (REGULATIONS if variant == "v3.8" else LOOKUP)
             if variant != "v3.5":
                 self.guide += FULFILMENT
+        if scope:
+            self.guide += SCOPE
+        if examples:
+            self.guide += DISTINCTIONS
         self.tools = [*setup.tools, AUTH, REQUEST_SCHEMA] + ([UPDATE] if self.plan else [])
         self.outer = {t["function"]["name"]: t["function"]["parameters"] for t in setup.tools}
         meta, self.ticket = contact(setup.opening or "")
@@ -211,6 +265,20 @@ class Controller:
             or tool.startswith(("get_", "list_", "search_", "read_", "find_", "check_"))
             or args.get("operation") == "read"
         )
+        if (
+            self.final_review_pending
+            and not internal
+            and allow_review
+            and self.identity.status == "verified"
+            and key in (("support", "send_support_message"), ("support", "done"))
+        ):
+            self.final_review_pending = False
+            # The draft has not reached the bank or the saved message prefix.
+            if self.hide_draft and tool == "send_support_message":
+                self.previous = None
+            self.notice = FINAL_REVIEW
+            self.completion_review = True
+            return None
         review_id = key if self.review_by_tool else index
         if (
             not internal
@@ -260,7 +328,7 @@ class Controller:
             "content": message.get("content"),
             "tool_calls": [{**calls[0], "id": calls[0].get("id") or f"local_{self.count}_{index}"}],
         }
-        if "reasoning_details" in message:
+        if self.carry_reasoning and "reasoning_details" in message:
             self.previous["reasoning_details"] = message["reasoning_details"]
         if name == "bank_directory":
             if self.pages is not None and "cursor" in args:

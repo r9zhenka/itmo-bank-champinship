@@ -1,7 +1,7 @@
-"""Luna V3.9 Train endpoint with a shared local spending ledger.
+"""Luna Train endpoints with a shared local spending ledger.
 
 Run from the repository root with
-python -m a2a_agent --agent agent_v3.train:TrainAgent --host 127.0.0.1 --port 8039
+python -m a2a_agent --agent agent_v3.train:ReviewTrainAgent --host 127.0.0.1 --port 8314
 """
 
 import math
@@ -63,10 +63,16 @@ def billed_request(send, body):
 
 class TrainAgent(BankAgent):
     version = "3.9.0"
+    train_variant = "v3.9"
 
     def __init__(self):
         os.environ["BANK_LUNA_EFFORT"] = "high"
-        super().__init__(model=LUNA, variant="v3.9")
+        super().__init__(model=LUNA, variant=self.train_variant)
 
     def request(self, body):
         return billed_request(super().request, body)
+
+
+class ReviewTrainAgent(TrainAgent):
+    version = "3.14.0-b"
+    train_variant = "v3.14b"

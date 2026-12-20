@@ -235,3 +235,145 @@ def test_last_valid_action_does_not_spend_last_attempt_on_a_reminder(tmp_path, m
         controller.propose(
             operation("cards", "get_cards", customer_id="unknown"), bank.turns, final_attempt=True
         )
+
+
+@pytest.mark.parametrize("pair", [("v3.11", "v3.12"), ("v3.9", "v3.13")])
+def test_reasoning_ablation_preserves_the_entire_visible_conversation(pair):
+    outputs = []
+    for variant in pair:
+        bank, controller = episode(variant=variant)
+        initial = controller.payload({"reasoning": {"effort": "high"}}, "system", 0)
+        authenticate(bank, controller)
+        controller.payload({}, "system", bank.turns)
+        call = operation("cards", "get_cards")
+        call["reasoning_details"] = [{"type": "reasoning.encrypted", "data": "opaque"}]
+        result = submit(bank, controller, call)
+        assert initial["messages"] == result["messages"][: len(initial["messages"])]
+        assert call["reasoning_details"][0]["data"] == "opaque"
+        assert result["messages"][-2]["tool_calls"] == call["tool_calls"]
+        assert "get_cards" in result["messages"][-1]["content"]
+        outputs.append(deepcopy(result))
+    assert outputs[0]["messages"][-2].pop("reasoning_details") == call["reasoning_details"]
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("variant", ["v3.9", "v3.10", "v3.11", "v3.12", "v3.13"])
+def test_scope_guidance_never_substitutes_for_identity(variant):
+    bank, controller = episode(mode="refused", variant=variant)
+    authenticate(bank, controller)
+    with pytest.raises(ValueError, match="Private access"):
+        controller.propose(operation("cards", "get_cards"), bank.turns)
+    assert not bank.verified and not bank.writes
+
+
+@pytest.mark.parametrize("variant_to_test", ["v3.14", "v3.14b"])
+def test_final_review_preserves_v312_payloads_through_a_bank_write(variant_to_test):
+    traces = []
+    for variant in ("v3.12", variant_to_test):
+        bank, controller = episode(variant=variant)
+        initial = controller.payload({}, "system", 0)
+        authenticate(bank, controller)
+        read = operation("cards", "get_cards")
+        read["reasoning_details"] = [{"type": "reasoning.encrypted", "data": "opaque"}]
+        submit(bank, controller, read)
+        block = operation("cards", "block_card", card_id="$CARD_1", reason="lost")
+        result = submit(bank, controller, block)
+        assert bank.writes == 1
+        traces.append((initial, result))
+    assert traces[0] == traces[1]
+
+
+@pytest.fixture(params=["v3.14", "v3.14b"])
+def review_episode(request):
+    bank, controller = episode(variant=request.param)
+    assert controller.hide_draft == (request.param == "v3.14b")
+    bank.tools["support", "send_support_message"] = {
+        "system_id": "support",
+        "tool_name": "send_support_message",
+        "description": "Reply to the authenticated customer",
+        "input_schema": schema({"customer_id": STRING, "text": STRING}),
+    }
+    authenticate(bank, controller)
+    controller.payload({}, "system", bank.turns)
+    return bank, controller
+
+
+def open_support_schema(bank, controller, tool):
+    lookup = propose("bank_directory", operation="open_tool", system_id="support", tool_name=tool)
+    submit(bank, controller, lookup)
+
+
+@pytest.mark.parametrize("first", ["send_support_message", "done"])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_final_review_is_shared_and_allows_immediate_retry_or_more_work(
+    review_episode, first, deferred
+):
+    bank, controller = review_episode
+    reply = operation("support", "send_support_message", text="Checked")
+    done = operation("support", "done")
+    message = reply if first == "send_support_message" else done
+    if not deferred:
+        open_support_schema(bank, controller, first)
+    prefix = deepcopy(controller.messages)
+    turn = controller.propose(message, bank.turns)
+    if deferred:
+        assert turn.calls[0]["name"] == "bank_directory"
+        execute(bank, controller, turn)
+        turn = controller.automatic(bank.turns)
+    assert turn is None and controller.completion_review
+    assert controller.automatic(bank.turns) is None and not bank.done
+    snapshot = controller.payload({}, "system", bank.turns)["messages"]
+    assert snapshot[: len(prefix)] == prefix
+    state = json.loads(snapshot[-1]["content"])
+    assert state["last_notice"]
+    if first == "send_support_message":
+        assert ("Checked" in json.dumps(snapshot)) == (not controller.hide_draft)
+    if deferred:
+        assert state["history"]["records"][-1]["tool"] == "open_tool"
+        submit(bank, controller, operation("cards", "get_cards"))
+    if first == "send_support_message":
+        (call,) = controller.propose(reply, bank.turns).calls
+        assert call["name"] == "bank_call"
+        assert call["arguments"]["tool_name"] == first
+        assert call["arguments"]["arguments"] == {"text": "Checked", "customer_id": bank.customer}
+        bank.turns += 1
+        controller.receive(Incoming(None, {call["id"]: '{"sent":true}'}, None, None))
+    submit(bank, controller, done)
+    assert bank.done
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_invalid_reply_does_not_consume_review(review_episode, deferred):
+    bank, controller = review_episode
+    invalid = operation("support", "send_support_message", text=123)
+    if deferred:
+        lookup = controller.propose(invalid, bank.turns)
+        execute(bank, controller, lookup)
+        with pytest.raises(ValueError):
+            controller.automatic(bank.turns)
+    else:
+        open_support_schema(bank, controller, "send_support_message")
+        with pytest.raises(ValueError):
+            controller.propose(invalid, bank.turns)
+    assert not controller.completion_review
+    valid = operation("support", "send_support_message", text="Checked")
+    assert controller.propose(valid, bank.turns) is None and controller.completion_review
+
+
+@pytest.mark.parametrize("tool", ["send_support_message", "done"])
+def test_final_attempt_with_open_schema_skips_only_review(review_episode, tool):
+    bank, controller = review_episode
+    open_support_schema(bank, controller, tool)
+    with pytest.raises(ValueError):
+        controller.propose(operation("support", tool, extra="x"), bank.turns, final_attempt=True)
+    args = {"text": "Checked"} if tool == "send_support_message" else {}
+    turn = controller.propose(operation("support", tool, **args), bank.turns, final_attempt=True)
+    assert not controller.completion_review
+    (call,) = turn.calls
+    assert call["name"] == "bank_call" and call["arguments"]["tool_name"] == tool
+
+
+def test_public_done_without_identity_needs_no_review():
+    bank, controller = episode("rates", variant="v3.14")
+    submit(bank, controller, operation("support", "done"))
+    assert bank.done and not controller.completion_review
