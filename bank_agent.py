@@ -23,8 +23,10 @@ from export_cases import export_case
 
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
 LUNA = "openai/gpt-6-luna"
+TERRA = "openai/gpt-6.1-terra"
+OPENAI_MODELS = (LUNA, TERRA)
 LUNA_MAX_TOKENS = 8192
-MODELS = {"deepseek": MODEL, "luna": LUNA}
+MODELS = {"deepseek": MODEL, "luna": LUNA, "terra": TERRA}
 URL = "https://openrouter.ai/api/v1/chat/completions"
 PROMPT = """Решай обращение клиента виртуального банка. Следуй инструкциям и регламентам банка.
 Используй доступные инструменты для поиска операций, проверки данных и условий.
@@ -107,7 +109,7 @@ def select_model(name: str | None = None) -> str:
     if name in MODELS.values():
         return name
     if name not in MODELS:
-        raise ValueError("Unknown BANK_MODEL. Use luna or deepseek.")
+        raise ValueError("Unknown BANK_MODEL. Use luna, terra or deepseek.")
     return MODELS[name]
 
 
@@ -121,12 +123,12 @@ def luna_effort() -> str | None:
 
 
 def verify_route(model: str, response: Obj) -> None:
-    if model == LUNA and (
+    if model in OPENAI_MODELS and (
         response.get("provider") != "OpenAI"
-        or response.get("model") != LUNA
+        or response.get("model") != model
         or (response.get("usage") or {}).get("is_byok") is not True
     ):
-        raise ModelError("OpenAI Luna BYOK not confirmed", retry=False)
+        raise ModelError(f"OpenAI BYOK not confirmed for {model}", retry=False)
 
 
 class Dialogue:
@@ -155,9 +157,9 @@ class Dialogue:
         model = select_model(model)
         self.options: Obj = {
             "model": model,
-            "max_tokens": LUNA_MAX_TOKENS if model == LUNA else 4096,
+            "max_tokens": LUNA_MAX_TOKENS if model in OPENAI_MODELS else 4096,
         }
-        if model == LUNA:
+        if model in OPENAI_MODELS:
             if effort := luna_effort():
                 self.options["reasoning"] = {"effort": effort}
             self.options.update(
@@ -259,6 +261,8 @@ class BankAgent(Agent):
         self.model = select_model(model)
         if self.model == LUNA:
             self.name = "bank-luna"
+        elif self.model == TERRA:
+            self.name = "bank-terra"
         self.route_error: str | None = None
         self.baseline = baseline
         self.simulate = simulate
